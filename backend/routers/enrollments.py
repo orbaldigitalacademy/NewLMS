@@ -1,4 +1,5 @@
 """Enrollments router: enroll in free course, view enrollments, progress, certificate."""
+from pymongo.errors import DuplicateKeyError
 from datetime import datetime, timezone
 from typing import List
 from uuid import uuid4
@@ -31,62 +32,26 @@ class ProgressRequest(BaseModel):
     completed: bool = False
 
 
-async def _create_enrollment(user: User, course: Course) -> Enrollment:
+async def _create_enrollment(
+    user: User,
+    course: Course,
+) -> Enrollment:
 
-    # Check whether the student is already enrolled
-    existing = await db.enrollments.find_one({
+    now = datetime.now(timezone.utc)
+
+    enrollment_filter = {
         "user_id": user.id,
-        "course_id": course.id
-    })
+        "course_id": course.id,
+    }
 
-    # -----------------------------------------
-    # EXISTING ENROLLMENT
-    # -----------------------------------------
-    if existing:
-
-        await db.enrollments.update_one(
-            {"_id": existing["_id"]},
-            {
-                "$set": {
-                    "payment_status": "approved",
-                    "access_granted": True,
-                }
-            }
-        )
-
-        # Preserve existing enrollment date
-        # Initialize it only if missing
-        if "enrollment_date" not in existing:
-            await db.enrollments.update_one(
-                {
-                    "_id": existing["_id"],
-                    "enrollment_date": {"$exists": False}
-                },
-                {
-                    "$set": {
-                        "enrollment_date": (
-                            existing.get("created_at")
-                            or datetime.now(timezone.utc)
-                        )
-                    }
-                }
-            )
-
-        updated = await db.enrollments.find_one({
-            "_id": existing["_id"]
-        })
-
-        return Enrollment.from_mongo(updated)
-
-    # -----------------------------------------
-    # NEW ENROLLMENT
-    # -----------------------------------------
-
+    # Prepare a new enrollment
     enroll = Enrollment(
         user_id=user.id,
         course_id=course.id,
         course_title=course.title,
-        course_image=getattr(course, "image_url", None),
+        course_image=getattr(
+            course, "image_url", None
+        ),
         payment_status="approved",
         access_granted=True,
         completed_lessons=[],
@@ -95,22 +60,108 @@ async def _create_enrollment(user: User, course: Course) -> Enrollment:
 
     enrollment_data = enroll.to_mongo()
 
-    # Store enrollment date permanently
-    enrollment_data["enrollment_date"] = datetime.now(timezone.utc)
+    enrollment_data["enrollment_date"] = now
 
-    await db.enrollments.insert_one(enrollment_data)
+    # Avoid conflicts between $set and $setOnInsert
+    enrollment_data.pop("payment_status", None)
+    enrollment_data.pop("access_granted", None)
 
-    # Update course enrollment count
-    await db.courses.update_one(
-        {"_id": course.id},
-        {
-            "$inc": {
-                "enrollment_count": 1
-            }
-        }
+    # These fields are included in the upsert filter
+    enrollment_data.pop("user_id", None)
+    enrollment_data.pop("course_id", None)
+
+    # ---------------------------------------------
+    # ATOMIC ENROLLMENT CREATION OR ACTIVATION
+    # ---------------------------------------------
+
+    created = False
+
+    try:
+
+        result = await db.enrollments.update_one(
+            enrollment_filter,
+            {
+                "$set": {
+                    "payment_status": "approved",
+                    "access_granted": True,
+                },
+
+                "$setOnInsert": enrollment_data,
+            },
+            upsert=True,
+        )
+
+        created = result.upserted_id is not None
+
+    except DuplicateKeyError:
+
+        # Another request created the enrollment first
+        await db.enrollments.update_one(
+            enrollment_filter,
+            {
+                "$set": {
+                    "payment_status": "approved",
+                    "access_granted": True,
+                }
+            },
+        )
+
+    # ---------------------------------------------
+    # RETRIEVE ENROLLMENT
+    # ---------------------------------------------
+
+    updated = await db.enrollments.find_one(
+        enrollment_filter
     )
 
-    return enroll
+    if not updated:
+
+        raise HTTPException(
+            status_code=500,
+            detail="Unable to activate enrollment",
+        )
+
+    # ---------------------------------------------
+    # PRESERVE HISTORICAL ENROLLMENT DATE
+    # ---------------------------------------------
+
+    if not updated.get("enrollment_date"):
+
+        await db.enrollments.update_one(
+            {
+                "_id": updated["_id"],
+                "enrollment_date": None,
+            },
+            {
+                "$set": {
+                    "enrollment_date": (
+                        updated.get("created_at") or now
+                    )
+                }
+            },
+        )
+
+    # ---------------------------------------------
+    # UPDATE ENROLLMENT COUNT FOR NEW STUDENTS ONLY
+    # ---------------------------------------------
+
+    if created:
+
+        await db.courses.update_one(
+            {"_id": course.id},
+            {
+                "$inc": {
+                    "enrollment_count": 1
+                }
+            },
+        )
+
+    # Retrieve the final enrollment document
+    updated = await db.enrollments.find_one(
+        enrollment_filter
+    )
+
+    return Enrollment.from_mongo(updated)
     
 @router.post("/free", response_model=Enrollment)
 async def enroll_free(data: EnrollRequest, user: User = Depends(get_current_user)):

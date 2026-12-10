@@ -20,7 +20,7 @@ from routers.alumni_networking import (
     router as alumni_networking_router,
     create_alumni_networking_indexes,
 )
-
+from routers.payments import create_payment_indexes
 
 
 ROOT_DIR = Path(__file__).parent
@@ -400,6 +400,7 @@ async def lifespan(_app: FastAPI):
         "certificate_id",
         unique=True
     )
+    await create_payment_indexes()
     await create_alumni_indexes()
     print("Alumni profiles and email queue indexes initialized")
     

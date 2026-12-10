@@ -547,15 +547,17 @@ async def get_pending_payments(
 async def my_payments(
     current_user: User = Depends(get_current_user),
 ):
+
     payments = []
 
     cursor = db.payments.find(
         {
             "user_id": current_user.id
         }
-    )
+    ).sort("created_at", -1)
 
     async for payment in cursor:
+
         course = await db.courses.find_one(
             {"_id": payment["course_id"]}
         )
@@ -563,17 +565,45 @@ async def my_payments(
         payments.append(
             {
                 "id": payment["_id"],
+
+                "course_id": payment["course_id"],
+
                 "course_title": (
                     course["title"] if course else ""
                 ),
+
                 "amount": payment["amount"],
+
+                "currency": payment.get(
+                    "currency", "NGN"
+                ),
+
                 "status": payment["status"],
+
                 "payment_method": payment.get(
                     "payment_method"
                 ),
+
+                "reference": payment.get(
+                    "reference"
+                ),
+
+                "payment_channel": payment.get(
+                    "payment_channel"
+                ),
+
+                "payment_proof_url": payment.get(
+                    "payment_proof_url"
+                ),
+
                 "submitted_at": payment.get(
                     "created_at"
                 ),
+
+                "paid_at": payment.get(
+                    "paid_at"
+                ),
+
                 "remarks": payment.get(
                     "remarks"
                 ),

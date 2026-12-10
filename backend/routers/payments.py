@@ -289,3 +289,52 @@ async def paystack_webhook(request: Request):
         await _finalize_payment(reference)
     return {"status": "ok"}
 
+async def create_payment_indexes():
+
+    # Unique Paystack or manual transaction reference
+
+    await db.payments.create_index(
+        [("reference", 1)],
+        unique=True,
+        partialFilterExpression={
+            "reference": {
+                "$type": "string"
+            }
+        },
+        name="unique_payment_reference",
+    )
+
+    # Efficient student payment history queries
+
+    await db.payments.create_index(
+        [
+            ("user_id", 1),
+            ("course_id", 1),
+        ],
+        name="payment_user_course",
+    )
+
+    # Efficient admin payment queries
+
+    await db.payments.create_index(
+        [
+            ("payment_method", 1),
+            ("status", 1),
+        ],
+        name="payment_method_status",
+    )
+
+    # Prevent duplicate enrollment
+
+    await db.enrollments.create_index(
+        [
+            ("user_id", 1),
+            ("course_id", 1),
+        ],
+        unique=True,
+        name="unique_student_course_enrollment",
+    )
+
+    logger.info(
+        "Payment and enrollment indexes initialized"
+    )

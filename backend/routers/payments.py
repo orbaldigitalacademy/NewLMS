@@ -2,6 +2,10 @@
 import os
 import uuid
 import logging
+from decimal import Decimal
+from pymongo import ReturnDocument
+from pymongo.errors import DuplicateKeyError
+from urllib.parse import urlsplit
 from fastapi import APIRouter, Depends, HTTPException, Request, status
 from datetime import datetime, timezone
 from auth import require_roles
@@ -23,6 +27,7 @@ from services.payment_service import (
     verify_webhook_signature,
 )
 from routers.enrollments import _create_enrollment
+from routers.enrollment_offers import student_offer, now as offer_now
 
 router = APIRouter(prefix="/payments", tags=["payments"])
 logger = logging.getLogger(__name__)
@@ -112,6 +117,8 @@ async def initialize_payment(
             status_code=400,
             detail="You already have access to this course",
         )
+
+    await guard_offer_checkout(user.id, course.id)
 
     # Generate unique reference
 
@@ -226,6 +233,8 @@ async def submit_bank_payment(
             "Already enrolled in this course",
         )
 
+    await guard_offer_checkout(user.id, course.id)
+
     # Prevent duplicate pending payment
     existing_payment = await db.payments.find_one(
         {
@@ -264,6 +273,108 @@ async def submit_bank_payment(
         "payment_id": payment.id,
     }
 
+async def guard_offer_checkout(user_id, course_id):
+    if await db.offer_checkout_locks.find_one({'_id': f'{user_id}:{course_id}'}) or await db.enrollment_offers.find_one({'accepted_user_id': user_id, 'course_id': course_id, '$or': [{'status': 'payment_pending'}, {'status': 'accepted', 'expires_at': {'$gt': offer_now()}}]}):
+        raise HTTPException(409, 'An offer checkout is already open. Use the personalized offer or contact admissions.')
+
+async def initialize_offer_payment(offer_id, user):
+    if not is_enabled() or not is_configured():
+        raise HTTPException(503, 'Online payment is currently unavailable')
+    callback = os.getenv('PAYSTACK_CALLBACK_URL', '').strip()
+    if urlsplit(callback).scheme != 'https':
+        raise HTTPException(503, 'HTTPS payment callback is not configured')
+    doc = await student_offer(offer_id, user)
+    if doc['status'] == 'paid':
+        raise HTTPException(409, 'Offer is already paid. Open My Courses.')
+    if doc.get('accepted_user_id') != user.id:
+        raise HTTPException(403, 'Accept the offer first')
+    if doc['currency'] != 'NGN' or not Decimal(doc['final_price']).is_finite() or Decimal(doc['final_price']) <= 0:
+        raise HTTPException(400, 'This offer requires admissions assistance (zero fee or non-NGN).')
+    mode = get_payment_mode()
+    if mode == 'test' and os.getenv('PAYSTACK_ALLOW_TEST_FULFILLMENT', 'false').lower() != 'true':
+        raise HTTPException(403, 'Test fulfillment disabled')
+    if doc['status'] == 'payment_pending':
+        if doc.get('payment_environment') != mode:
+            raise HTTPException(409, 'Payment environment changed. Contact support.')
+        payment = await db.payments.find_one({'reference': doc['payment_reference'], 'offer_id': str(offer_id), 'user_id': user.id})
+        if payment and payment.get('status') == 'pending' and payment.get('authorization_url'):
+            # Verify before resuming: a callback may have been missed.
+            result = await verify_transaction(payment['reference'])
+            if not result.get('status'):
+                raise HTTPException(503, 'Unable to check existing payment. Do not pay again.')
+            tx = result.get('data') or {}
+            if tx.get('status') == 'success':
+                await _finalize_payment(payment['reference'])
+                raise HTTPException(409, 'Payment confirmed. Refresh your offer or open My Courses.')
+            if tx.get('status') not in ('pending', 'ongoing', 'abandoned', 'failed'):
+                raise HTTPException(409, 'Payment outcome uncertain. Check with admissions before retrying.')
+            if tx.get('status') in ('abandoned', 'failed'):
+                raise HTTPException(409, 'Checkout did not complete. Contact admissions to reconcile the reference.')
+            return {'authorization_url': payment['authorization_url'], 'reference': payment['reference']}
+        raise HTTPException(409, 'Checkout already reserved. Check payment status or contact support; do not pay again.')
+    if doc['status'] != 'accepted' or doc['expires_at'] <= offer_now():
+        raise HTTPException(409, 'Offer is no longer valid')
+    if not await db.courses.find_one({'_id': doc['course_id'], 'is_published': True}):
+        raise HTTPException(409, 'Course is no longer published')
+    if await db.enrollments.find_one({'user_id': user.id, 'course_id': doc['course_id'], 'access_granted': True}):
+        raise HTTPException(409, 'You already have course access')
+    if await db.payments.find_one({'user_id': user.id, 'course_id': doc['course_id'], 'status': 'pending'}):
+        raise HTTPException(409, 'Another payment is pending. Reconcile it before starting an offer checkout.')
+    # Unique per student/course reservation; never automatically unlock an uncertain charge.
+    lock_id = f"{user.id}:{doc['course_id']}"
+    try:
+        await db.offer_checkout_locks.insert_one({'_id': lock_id, 'offer_id': str(offer_id), 'created_at': offer_now()})
+    except DuplicateKeyError:
+        raise HTTPException(409, 'A checkout is reserved for this course. Refresh the offer or contact admissions.')
+    reference = f'ODA-OFFER-{offer_id.hex}'
+    stamp = offer_now()
+    reserved = await db.enrollment_offers.find_one_and_update(
+        {'_id': str(offer_id), 'status': 'accepted', 'accepted_user_id': user.id, 'expires_at': {'$gt': stamp}},
+        {'$set': {'status': 'payment_pending', 'payment_reference': reference, 'payment_environment': mode},
+         '$push': {'audit': {'action': 'checkout_reserved', 'actor': user.id, 'at': stamp}}}, return_document=ReturnDocument.AFTER)
+    if not reserved:
+        await db.offer_checkout_locks.delete_one({'_id': lock_id, 'offer_id': str(offer_id)})
+        raise HTTPException(409, 'Offer changed. Refresh before proceeding.')
+    payment = Payment(user_id=user.id, course_id=doc['course_id'], amount=float(Decimal(doc['final_price'])),
+                      currency='NGN', reference=reference, email=user.email, offer_id=str(offer_id),
+                      payment_method='paystack', payment_environment=mode, status='pending')
+    await db.payments.insert_one(payment.to_mongo())
+    result = await initialize_transaction(email=user.email, amount_naira=payment.amount, reference=reference,
+        callback_url=callback, metadata={'offer_id': str(offer_id), 'course_id': payment.course_id, 'user_id': user.id})
+    data = result.get('data') or {}
+    url = data.get('authorization_url') or ''
+    parsed = urlsplit(url)
+    if not result.get('status') or data.get('reference') != reference or parsed.scheme != 'https' or parsed.hostname != 'checkout.paystack.com':
+        raise HTTPException(503, 'Checkout initialization not confirmed. Contact support with your reference; do not create another payment.')
+    await db.payments.update_one({'reference': reference}, {'$set': {'authorization_url': url}})
+    return {'authorization_url': url, 'reference': reference}
+
+async def validate_payment_offer(payment):
+    if not payment.offer_id:
+        return
+    offer = await db.enrollment_offers.find_one({'_id': payment.offer_id})
+    if not offer or offer['status'] not in ('payment_pending', 'paid') or any((
+        offer.get('payment_reference') != payment.reference,
+        offer.get('accepted_user_id') != payment.user_id,
+        offer.get('course_id') != payment.course_id,
+        offer.get('email') != str(payment.email).lower(),
+        offer.get('currency') != payment.currency,
+        offer.get('payment_environment') != payment.payment_environment,
+        Decimal(offer['final_price']) != Decimal(str(payment.amount)),
+    )):
+        raise HTTPException(409, 'Payment offer mismatch; admissions must reconcile this transaction')
+
+async def mark_offer_paid(payment, enrollment, paid_at):
+    if not payment.offer_id:
+        return
+    await validate_payment_offer(payment)
+    stamp = offer_now()
+    await db.enrollment_offers.update_one(
+        {'_id': payment.offer_id, 'status': 'payment_pending', 'payment_reference': payment.reference},
+        {'$set': {'status': 'paid', 'paid_at': paid_at or stamp, 'enrollment_id': str(enrollment['_id'])},
+         '$push': {'audit': {'action': 'payment_verified_and_enrolled', 'actor': 'paystack', 'at': stamp}}})
+    # Keep reservation permanently: this offer must never be charged again.
+
 async def _finalize_payment(reference: str) -> dict:
 
     # Retrieve original payment record
@@ -284,6 +395,7 @@ async def _finalize_payment(reference: str) -> dict:
 
     payment = Payment.from_mongo(payment_doc)
 
+    await validate_payment_offer(payment)
     mode = get_payment_mode()
 
     # Verify payment environment
@@ -308,7 +420,7 @@ async def _finalize_payment(reference: str) -> dict:
 
     # Check whether payment has already been processed
 
-    if payment.status == "success":
+    if payment.status == "success" and (not payment.offer_id or (payment.verified_at and payment.paystack_transaction_id is not None)):
 
         existing = await db.enrollments.find_one(
             {
@@ -319,12 +431,16 @@ async def _finalize_payment(reference: str) -> dict:
         )
 
         if existing:
+            await mark_offer_paid(payment, existing, payment.paid_at)
 
             return {
                 "status": "success",
                 "already": True,
                 "course_id": payment.course_id,
             }
+
+        if payment.offer_id:
+            raise HTTPException(409, "Payment already recorded but access unavailable. Contact admissions.")
 
     # Verify directly with Paystack
 
@@ -414,6 +530,9 @@ async def _finalize_payment(reference: str) -> dict:
             detail="Payment customer mismatch",
         )
 
+    if payment.offer_id and transaction.get("id") is None:
+        raise HTTPException(400, "Missing verified transaction ID")
+
     # Retrieve student and course
 
     course_doc = await db.courses.find_one(
@@ -473,6 +592,8 @@ async def _finalize_payment(reference: str) -> dict:
             }
         },
     )
+
+    await mark_offer_paid(payment, enrollment, transaction.get("paid_at"))
 
     return {
         "status": "success",

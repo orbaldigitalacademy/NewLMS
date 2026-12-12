@@ -21,6 +21,7 @@ from routers.alumni_networking import (
     create_alumni_networking_indexes,
 )
 from routers.payments import create_payment_indexes
+from routers.enrollment_offers import router as enrollment_offers_router
 
 
 ROOT_DIR = Path(__file__).parent
@@ -474,6 +475,7 @@ print("=================================")
 app.include_router(api_router)
 
 app.include_router(settings_router, prefix="/api")
+app.include_router(enrollment_offers_router, prefix="/api")
 app.include_router(api_router)
 app.include_router(testimonials.router)
 app.include_router(uploads_router.router,prefix="/api",)

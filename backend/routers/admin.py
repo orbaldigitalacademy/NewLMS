@@ -326,6 +326,8 @@ async def approve_payment(
         raise HTTPException(status.HTTP_404_NOT_FOUND, "Payment not found")
 
     payment = Payment.from_mongo(payment_doc)
+    if payment.offer_id:
+        raise HTTPException(409, "Offer-linked Paystack payments must be reconciled through Paystack verification.")
     if payment.status != "pending":
         raise HTTPException(
             status.HTTP_400_BAD_REQUEST, "Payment has already been processed."
@@ -367,6 +369,8 @@ async def reject_payment(
         raise HTTPException(status.HTTP_404_NOT_FOUND, "Payment not found")
 
     payment = Payment.from_mongo(payment_doc)
+    if payment.offer_id:
+        raise HTTPException(409, "Offer-linked Paystack payments must be reconciled through Paystack verification.")
     if payment.status != "pending":
         raise HTTPException(
             status.HTTP_400_BAD_REQUEST, "Payment has already been processed."

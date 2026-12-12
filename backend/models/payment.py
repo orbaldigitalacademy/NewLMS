@@ -39,6 +39,8 @@ class Payment(BaseDocument):
 
     status: PaymentStatus = "pending"
 
+    offer_id: Optional[str] = None
+
     # Transaction reference
     reference: Optional[str] = None
 

@@ -66,6 +66,7 @@ def view(doc, student=False):
     fields = ('course_id','course_title','original_price','discount_percent','final_price','currency','expires_at','accepted_at','created_at')
     result = {k: doc.get(k) for k in fields}
     result.update(offer_id=doc['_id'], status=status)
+    result.update({k: doc.get(k) for k in ("payment_reference", "paid_at", "payment_environment", "enrollment_id")})
     if not student:
         result.update({k: doc.get(k) for k in ('lead_id','student_name','email','delivery_status','last_email_at','created_by','revoked_at','revoke_reason')})
         if result['delivery_status'] == 'sending' and doc.get('next_email_at', '') <= now():
@@ -115,10 +116,10 @@ async def create_offer(data: OfferCreate):
     return view(doc)
 
 @router.get('/internal', dependencies=[Depends(require_service)])
-async def list_offers(skip: int = 0, limit: int = 50):
+async def list_offers(skip: int = 0, limit: int = 50, paid_only: bool = False):
     if skip < 0 or not 1 <= limit <= 100:
         raise HTTPException(400, 'Invalid pagination')
-    docs = await db.enrollment_offers.find({}).sort([('created_at', -1), ('_id', -1)]).skip(skip).limit(limit+1).to_list(limit+1)
+    docs = await db.enrollment_offers.find({'status': 'paid', 'payment_environment': 'live'} if paid_only else {}).sort([('created_at', -1), ('_id', -1)]).skip(skip).limit(limit+1).to_list(limit+1)
     return {'items': [view(d) for d in docs[:limit]], 'has_more': len(docs)>limit}
 
 @router.post('/internal/{offer_id}/revoke', dependencies=[Depends(require_service)])
@@ -196,3 +197,10 @@ async def accept_offer(offer_id: UUID, response: Response, user: User = Depends(
             return view(latest, student=True)
         raise HTTPException(409, 'Offer changed. Reload to review.')
     return view(updated, student=True)
+
+
+@router.post('/{offer_id}/checkout')
+async def checkout_offer(offer_id: UUID, response: Response, user: User = Depends(get_current_user)):
+    from routers.payments import initialize_offer_payment
+    response.headers['Cache-Control'] = 'no-store'
+    return await initialize_offer_payment(offer_id, user)

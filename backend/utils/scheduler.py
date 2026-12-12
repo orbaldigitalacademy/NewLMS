@@ -33,6 +33,7 @@ async def abandon_stale_payments():
     result = await db.payments.update_many(
         {
             "status": "pending",
+            "offer_id": None,
             "created_at": {"$lt": cutoff}
         },
         {

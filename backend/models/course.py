@@ -124,6 +124,10 @@ class Course(BaseDocument):
     class_time: Optional[str] = None
     class_duration: Optional[str] = None
     venue: Optional[str] = None
+    # Public admissions metadata (never store private classroom invitations here).
+    training_mode: Optional[str] = Field(default=None, max_length=200)
+    certificate_title: Optional[str] = Field(default=None, max_length=200)
+    admissions_whatsapp_url: Optional[str] = Field(default=None, max_length=500)
 
     is_published: bool = False
     enrollment_count: int = 0
@@ -172,6 +176,10 @@ class CourseCreate(BaseModel):
     class_time: Optional[str] = None
     class_duration: Optional[str] = None
     venue: Optional[str] = None
+    # Public admissions metadata (never store private classroom invitations here).
+    training_mode: Optional[str] = Field(default=None, max_length=200)
+    certificate_title: Optional[str] = Field(default=None, max_length=200)
+    admissions_whatsapp_url: Optional[str] = Field(default=None, max_length=500)
 
     duration: str = ""
     duration_minutes: int = 0
@@ -231,6 +239,10 @@ class CourseUpdate(BaseModel):
     class_time: Optional[str] = None
     class_duration: Optional[str] = None
     venue: Optional[str] = None
+    # Public admissions metadata (never store private classroom invitations here).
+    training_mode: Optional[str] = Field(default=None, max_length=200)
+    certificate_title: Optional[str] = Field(default=None, max_length=200)
+    admissions_whatsapp_url: Optional[str] = Field(default=None, max_length=500)
 
     duration: Optional[str] = None
     duration_minutes: Optional[int] = None

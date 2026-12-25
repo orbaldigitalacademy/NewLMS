@@ -34,6 +34,9 @@ def targets(draft, module=None, lesson=None):
 
 def key(i,j): return f'm{i}_l{j}'
 
+def snapshot(entry,actor):
+    return {'id':str(uuid4()),'content':entry['content'],'reviewed':entry.get('reviewed',False),'saved_at':utc().isoformat(),'actor':actor}
+
 async def generate(draft,i,j,model):
     m=draft['outline']['modules'][i]; lesson=m['lessons'][j]
     schema={'type':'object','properties':{k:{'type':'string'} for k in LessonContent.model_fields},'required':list(LessonContent.model_fields),'additionalProperties':False}
@@ -66,6 +69,8 @@ async def process_lesson_job():
         if not (await coll.update_one(filt,{'$set':{'job.model':cfg['model']}})).matched_count:return
         content,usage=await generate(d,i,j,cfg['model'])
         pending=job['pending'][1:]; entry={'content':content,'usage':usage,'updated_at':utc().isoformat(),'reviewed':False}
+        old=d.get('lesson_content',{}).get(key(i,j))
+        if old: entry['history']=(old.get('history',[])+[snapshot(old,actor)])[-3:]
         await coll.update_one(filt,{'$set':{'lesson_content.'+key(i,j):entry,'job.pending':pending,'job.status':'queued' if pending else 'succeeded','job.error':None,'updated_at':utc().isoformat()},'$inc':{'revision':1,'job.completed':1}})
     except Exception as exc:
         await coll.update_one(filt,{'$set':{'job.status':'failed','job.error':str(exc) if isinstance(exc,GenerationError) else 'Lesson generation failed; retry explicitly. A charge may have occurred.','job.usage':getattr(exc,'usage',{})},'$inc':{'revision':1}})

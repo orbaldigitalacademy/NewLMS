@@ -43,6 +43,7 @@ async def create_studio_indexes():
     await db.ai_course_drafts.create_index([("owner_id", 1), ("updated_at", -1)])
     await db.courses.create_index("instructor_id")
     await create_outline_indexes()
+    await db.ai_course_drafts.create_index([("status", 1), ("updated_at", -1)])
 
 @router.get("/admin/instructors")
 async def list_instructors(_: User = Depends(require_admin)):
@@ -145,7 +146,7 @@ async def update_draft(draft_id: str, data: DraftUpdate, user: User = Depends(st
     if previous.get("outline") and any(previous.get(k) != v for k,v in values.items()):
         updates.update(outline_stale=True, outline_status="review", outline_approved_at=None, outline_approved_by=None)
     result = await db.ai_course_drafts.update_one(
-        {"_id": draft_id, **draft_scope(user), "revision": data.revision, "status": "draft", "job.status": {"$nin": list(BUSY)}},
+        {"_id": draft_id, **draft_scope(user), "revision": data.revision, "status": {"$in": ["draft", "changes_requested"]}, "job.status": {"$nin": list(BUSY)}},
         {"$set": updates, "$inc": {"revision": 1}})
     if not result.matched_count:
         raise HTTPException(409, "Draft changed; reopen it before editing again")
@@ -154,7 +155,7 @@ async def update_draft(draft_id: str, data: DraftUpdate, user: User = Depends(st
 @router.delete("/ai-courses/drafts/{draft_id}", status_code=204)
 async def delete_draft(draft_id: str, revision: int = Query(..., ge=1), user: User = Depends(staff)):
     await get_owned_draft(draft_id, user)
-    result = await db.ai_course_drafts.delete_one({"_id": draft_id, **draft_scope(user), "revision": revision, "status": "draft", "job.status": {"$nin": list(BUSY)}})
+    result = await db.ai_course_drafts.delete_one({"_id": draft_id, **draft_scope(user), "revision": revision, "status": "draft", "review_events": {"$exists": False}, "job.status": {"$nin": list(BUSY)}})
     if not result.deleted_count:
         raise HTTPException(409, "Draft changed; reopen it before deleting")
 
@@ -166,7 +167,7 @@ async def usage(user: User = Depends(staff)):
 
 def editable_filter(draft_id, user, revision):
     return {"_id":draft_id, **draft_scope(user), "revision":revision,
-            "status":"draft","job.status":{"$nin":list(BUSY)}}
+            "status":{"$in":["draft","changes_requested"]},"job.status":{"$nin":list(BUSY)}}
 
 @router.post("/ai-courses/drafts/{draft_id}/generate-outline", status_code=202)
 async def enqueue_outline(draft_id: str, data: RevisionInput, user: User = Depends(staff)):
@@ -363,4 +364,51 @@ async def edit_assessment(draft_id:str,assessment_id:str,data:AssessmentEdit,use
 async def delete_assessment(draft_id:str,assessment_id:str,revision:int=Query(...,ge=1),user:User=Depends(staff)):
     r=await db.ai_course_drafts.update_one({**editable_filter(draft_id,user,revision),'assessments.id':assessment_id},{'$pull':{'assessments':{'id':assessment_id}},'$inc':{'revision':1}})
     if not r.matched_count: raise HTTPException(409,'Draft changed or assessment not found.')
+    return public(await get_owned_draft(draft_id,user))
+
+# Phase 7A: review events and in-app notifications are committed atomically
+# with the draft state. No live course or examination writes.
+from typing import Literal
+from pydantic import BaseModel, Field
+from services.ai_review import transition, readiness
+
+class ReviewAction(BaseModel):
+    revision: int = Field(ge=1)
+    action: Literal['submit','resubmit','begin','comment','request_changes','approve','reject']
+    comment: str = Field(default='', max_length=2000)
+
+@router.get('/admin/ai-studio/reviews')
+async def review_queue(_: User=Depends(require_admin), skip:int=Query(0,ge=0), limit:int=Query(30,ge=1,le=100)):
+    scope={'review_events.0':{'$exists':True}}
+    docs=await db.ai_course_drafts.find(scope,{'title':1,'owner_name':1,'status':1,'revision':1,'updated_at':1}).sort('updated_at',-1).skip(skip).limit(limit).to_list(limit)
+    return {'items':[public(d) for d in docs],'total':await db.ai_course_drafts.count_documents(scope)}
+
+@router.get('/ai-courses/review-notifications')
+async def review_notifications(user:User=Depends(staff), skip:int=Query(0,ge=0)):
+    scope={**draft_scope(user),'review_events.0':{'$exists':True}}
+    docs=await db.ai_course_drafts.find(scope,{'title':1,'status':1,'review_events':{'$slice':-1}}).sort('updated_at',-1).skip(skip).limit(30).to_list(30)
+    return {'items':[public(d) for d in docs]}
+
+@router.post('/ai-courses/drafts/{draft_id}/review')
+async def review_action(draft_id:str,data:ReviewAction,user:User=Depends(staff)):
+    d=await get_owned_draft(draft_id,user)
+    actor='admin' if user.role==UserRole.ADMIN else 'owner'
+    # Admin-owned drafts may be submitted, but never self-approved.
+    if data.action in {'submit','resubmit'} and d['owner_id']==user.id: actor='owner'
+    if data.action not in {'submit','resubmit'} and d['owner_id']==user.id:
+        raise HTTPException(403,'A different administrator must review this course')
+    if data.revision!=d['revision'] or (d.get('job') or {}).get('status') in BUSY:
+        raise HTTPException(409,'Refresh draft or wait for generation to finish')
+    try: target=transition(d['status'],data.action,actor,data.comment)
+    except ValueError as e: raise HTTPException(409,str(e))
+    if data.action in {'submit','resubmit','approve'}:
+        errors=readiness(d,fingerprint)
+        if errors: raise HTTPException(409,'; '.join(errors))
+    if len(d.get('review_events',[]))>=100: raise HTTPException(409,'Review audit limit reached; contact administrator')
+    stamp=now().isoformat()
+    event={'id':str(uuid4()),'action':data.action,'from':d['status'],'to':target,'actor_id':user.id,'actor_name':user.name,'comment':data.comment.strip(),'at':stamp,'revision':data.revision+1}
+    updates={'status':target,'updated_at':stamp}
+    if target=='approved': updates['approved_revision']=data.revision+1
+    result=await db.ai_course_drafts.update_one({'_id':draft_id,**draft_scope(user),'revision':data.revision,'status':d['status'],'job.status':{'$nin':list(BUSY)}},{'$set':updates,'$inc':{'revision':1},'$push':{'review_events':event}})
+    if not result.matched_count: raise HTTPException(409,'Draft changed; refresh before reviewing')
     return public(await get_owned_draft(draft_id,user))

@@ -1,5 +1,4 @@
-"""Private instructor workspace. No AI requests or publication in Phase 1."""
-import os
+"""Private instructor workspace and Phase 2 curriculum queue."""
 from datetime import datetime, timezone
 from uuid import uuid4
 
@@ -10,6 +9,9 @@ from auth import require_admin, require_roles
 from database import db
 from models.ai_studio import Assignment, DraftInput, DraftUpdate, InstructorCreate, InstructorPolicy
 from models.user import User, UserRole
+from models.ai_outline import RevisionInput, OutlineEdit
+from services.ai_outline_provider import config
+from services.ai_outline_worker import BUSY, quota_summary, create_outline_indexes
 from routers.auth import _create_verification_token, _build_verification_url, send_verification_email
 from utils.security import hash_password
 
@@ -21,7 +23,7 @@ async def staff(user: User = Depends(staff_role)):
         raise HTTPException(403, "Verify your instructor email first")
     return user
 DEFAULT_POLICY = InstructorPolicy().model_dump()
-PUBLIC_USER = {"_id": 1, "name": 1, "email": 1, "blocked": 1, "is_verified": 1, "ai_policy": 1}
+PUBLIC_USER = {"_id": 1, "name": 1, "email": 1, "blocked": 1, "is_verified": 1, "ai_policy": 1, "ai_outline_usage": 1}
 
 def now():
     return datetime.now(timezone.utc)
@@ -30,20 +32,15 @@ def public(doc):
     return {**{k: v for k, v in doc.items() if k != "_id"}, "id": str(doc["_id"])}
 
 def account(doc):
-    return {**public(doc), "ai_policy": {**DEFAULT_POLICY, **(doc.get("ai_policy") or {})}}
+    return {**public({k:v for k,v in doc.items() if k != "ai_outline_usage"}), "ai_policy": {**DEFAULT_POLICY, **(doc.get("ai_policy") or {})}, "usage": quota_summary(doc)}
 
 def draft_scope(user):
     return {} if user.role == UserRole.ADMIN else {"owner_id": user.id}
 
-def config():
-    return {"generation_available": False,
-            "provider_configured": bool(os.getenv("OPENAI_API_KEY", "").strip()),
-            "model": os.getenv("ORBAL_AI_MODEL", "").strip() or None,
-            "reason": "AI generation is introduced in Phase 2."}
-
 async def create_studio_indexes():
     await db.ai_course_drafts.create_index([("owner_id", 1), ("updated_at", -1)])
     await db.courses.create_index("instructor_id")
+    await create_outline_indexes()
 
 @router.get("/admin/instructors")
 async def list_instructors(_: User = Depends(require_admin)):
@@ -106,16 +103,16 @@ async def instructor_courses(user: User = Depends(staff)):
 @router.get("/instructor/dashboard")
 async def dashboard(user: User = Depends(staff)):
     scope = {} if user.role == UserRole.ADMIN else {"instructor_id": user.id}
-    doc = await db.users.find_one({"_id": user.id}, {"ai_policy": 1})
+    doc = await db.users.find_one({"_id": user.id}, {"ai_policy": 1, "ai_outline_usage": 1})
     return {"assigned_courses": await db.courses.count_documents(scope),
             "drafts": await db.ai_course_drafts.count_documents(draft_scope(user)),
             "ai_policy": {**DEFAULT_POLICY, **((doc or {}).get("ai_policy") or {})},
-            "generation_available": False}
+            "generation_available": config()["generation_available"], "usage": quota_summary(doc)}
 
 @router.get("/ai-courses/drafts")
 async def list_drafts(user: User = Depends(staff), skip: int = Query(0, ge=0), limit: int = Query(50, ge=1, le=100)):
     scope = draft_scope(user)
-    docs = await db.ai_course_drafts.find(scope, {"syllabus": 0}).sort("updated_at", -1).skip(skip).limit(limit).to_list(limit)
+    docs = await db.ai_course_drafts.find(scope, {"syllabus": 0, "outline": 0, "job_history": 0}).sort("updated_at", -1).skip(skip).limit(limit).to_list(limit)
     return {"items": [public(d) for d in docs], "total": await db.ai_course_drafts.count_documents(scope)}
 
 @router.post("/ai-courses/drafts", status_code=201)
@@ -138,10 +135,14 @@ async def read_draft(draft_id: str, user: User = Depends(staff)):
 
 @router.put("/ai-courses/drafts/{draft_id}")
 async def update_draft(draft_id: str, data: DraftUpdate, user: User = Depends(staff)):
-    await get_owned_draft(draft_id, user)
+    previous = await get_owned_draft(draft_id, user)
+    values = data.model_dump(exclude={"revision"})
+    updates = {**values, "updated_at": now().isoformat()}
+    if previous.get("outline") and any(previous.get(k) != v for k,v in values.items()):
+        updates.update(outline_stale=True, outline_status="review", outline_approved_at=None, outline_approved_by=None)
     result = await db.ai_course_drafts.update_one(
-        {"_id": draft_id, **draft_scope(user), "revision": data.revision, "status": "draft"},
-        {"$set": {**data.model_dump(exclude={"revision"}), "updated_at": now().isoformat()}, "$inc": {"revision": 1}})
+        {"_id": draft_id, **draft_scope(user), "revision": data.revision, "status": "draft", "job.status": {"$nin": list(BUSY)}},
+        {"$set": updates, "$inc": {"revision": 1}})
     if not result.matched_count:
         raise HTTPException(409, "Draft changed; reopen it before editing again")
     return public(await get_owned_draft(draft_id, user))
@@ -149,6 +150,78 @@ async def update_draft(draft_id: str, data: DraftUpdate, user: User = Depends(st
 @router.delete("/ai-courses/drafts/{draft_id}", status_code=204)
 async def delete_draft(draft_id: str, revision: int = Query(..., ge=1), user: User = Depends(staff)):
     await get_owned_draft(draft_id, user)
-    result = await db.ai_course_drafts.delete_one({"_id": draft_id, **draft_scope(user), "revision": revision, "status": "draft"})
+    result = await db.ai_course_drafts.delete_one({"_id": draft_id, **draft_scope(user), "revision": revision, "status": "draft", "job.status": {"$nin": list(BUSY)}})
     if not result.deleted_count:
         raise HTTPException(409, "Draft changed; reopen it before deleting")
+
+
+@router.get("/ai-courses/usage")
+async def usage(user: User = Depends(staff)):
+    doc = await db.users.find_one({"_id":user.id},{"ai_policy":1,"ai_outline_usage":1})
+    return {**quota_summary(doc), **config()}
+
+def editable_filter(draft_id, user, revision):
+    return {"_id":draft_id, **draft_scope(user), "revision":revision,
+            "status":"draft","job.status":{"$nin":list(BUSY)}}
+
+@router.post("/ai-courses/drafts/{draft_id}/generate-outline", status_code=202)
+async def enqueue_outline(draft_id: str, data: RevisionInput, user: User = Depends(staff)):
+    draft = await get_owned_draft(draft_id,user)
+    if not config()["generation_available"]:
+        raise HTTPException(503,"AI generation is not configured or enabled")
+    account_doc = await db.users.find_one({"_id":user.id},{"ai_policy":1,"ai_outline_usage":1})
+    q = quota_summary(account_doc)
+    if not q["allowed"]:
+        raise HTTPException(403,"AI generation is disabled for this account")
+    if q["remaining"] <= 0:
+        raise HTTPException(429,"Monthly AI generation allowance exhausted")
+    stamp = now().isoformat()
+    job = {"id":str(uuid4()),"status":"queued","requested_by":user.id,"queued_at":stamp,
+           "attempt_reserved":False,"error":None,"usage":{}}
+    update = {"$set":{"job":job,"updated_at":stamp},"$inc":{"revision":1}}
+    if draft.get("job"):
+        update["$push"] = {"job_history":{"$each":[draft["job"]],"$slice":-50}}
+    result = await db.ai_course_drafts.update_one(editable_filter(draft_id,user,data.revision),update)
+    if not result.matched_count:
+        raise HTTPException(409,"Draft changed or generation already in progress. Reload the draft.")
+    return public(await get_owned_draft(draft_id,user))
+
+@router.post("/ai-courses/drafts/{draft_id}/cancel-outline")
+async def cancel_outline(draft_id: str, data: RevisionInput, user: User = Depends(staff)):
+    await get_owned_draft(draft_id,user)
+    stamp = now().isoformat()
+    result = await db.ai_course_drafts.update_one(
+        {"_id":draft_id,**draft_scope(user),"revision":data.revision,"job.status":"queued"},
+        {"$set":{"job.status":"cancelled","job.finished_at":stamp,"updated_at":stamp},"$inc":{"revision":1}})
+    if not result.matched_count:
+        raise HTTPException(409,"Only queued jobs can be cancelled. Reload the draft.")
+    return public(await get_owned_draft(draft_id,user))
+
+@router.put("/ai-courses/drafts/{draft_id}/outline")
+async def edit_outline(draft_id: str, data: OutlineEdit, user: User = Depends(staff)):
+    draft = await get_owned_draft(draft_id,user)
+    try:
+        data.outline.validate_weeks(draft["duration_weeks"])
+    except ValueError as exc:
+        raise HTTPException(422,str(exc)) from None
+    stamp = now().isoformat()
+    result = await db.ai_course_drafts.update_one(editable_filter(draft_id,user,data.revision),
+        {"$set":{"outline":data.outline.model_dump(),"outline_status":"review","outline_stale":False,
+                 "outline_updated_at":stamp,"outline_approved_at":None,"outline_approved_by":None,"updated_at":stamp},
+         "$inc":{"revision":1}})
+    if not result.matched_count:
+        raise HTTPException(409,"Draft changed or generation in progress. Reload the draft.")
+    return public(await get_owned_draft(draft_id,user))
+
+@router.post("/ai-courses/drafts/{draft_id}/approve-outline")
+async def approve_outline(draft_id: str, data: RevisionInput, user: User = Depends(staff)):
+    draft = await get_owned_draft(draft_id,user)
+    if not draft.get("outline") or draft.get("outline_stale"):
+        raise HTTPException(409,"Generate or update the outline to match the current requirements first")
+    stamp = now().isoformat()
+    result = await db.ai_course_drafts.update_one(editable_filter(draft_id,user,data.revision),
+        {"$set":{"outline_status":"approved","outline_approved_at":stamp,"outline_approved_by":user.id,"updated_at":stamp},
+         "$inc":{"revision":1}})
+    if not result.matched_count:
+        raise HTTPException(409,"Draft changed or generation in progress. Reload the draft.")
+    return public(await get_owned_draft(draft_id,user))

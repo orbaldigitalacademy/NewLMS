@@ -7,23 +7,19 @@ import html
 import logging
 import os
 import secrets
-import smtplib
 from datetime import datetime, timedelta, timezone
-from email.message import EmailMessage
-from urllib.parse import urlencode
 
 import resend
-
+from urllib.parse import quote
 
 from fastapi import (
     APIRouter,
     BackgroundTasks,
     Depends,
     HTTPException,
-    Query,
     status,
 )
-from pydantic import BaseModel, EmailStr
+from pydantic import BaseModel, EmailStr, SecretStr
 
 from auth import get_current_user
 from database import db
@@ -36,6 +32,7 @@ from models.user import (
     UserRole,
 )
 from utils.security import create_access_token, hash_password, verify_password
+from services import account_activation as activation
 
 router = APIRouter(prefix="/auth", tags=["auth"])
 
@@ -63,9 +60,6 @@ EMAIL_FROM = os.getenv(
 PASSWORD_RESET_EMAIL_FROM = os.getenv(
     "PASSWORD_RESET_EMAIL_FROM",
     EMAIL_FROM
-)
-EMAIL_VERIFICATION_EXPIRE_HOURS = int(
-    os.getenv("EMAIL_VERIFICATION_EXPIRE_HOURS", "24")
 )
 
 # -------------------------------------------------------------------
@@ -114,448 +108,67 @@ def _role_value(user: User) -> str:
     return user.role.value if isinstance(user.role, UserRole) else user.role
 
 
-def _hash_verification_token(token: str) -> str:
-    """
-    Hash a verification token before saving it in MongoDB.
-
-    The raw token is sent to the user, but only its hash is stored.
-    """
-    return hashlib.sha256(token.encode("utf-8")).hexdigest()
+class VerificationLink(BaseModel):
+    token: SecretStr
 
 
-def _create_verification_token() -> tuple[str, str, datetime]:
-    """
-    Generate a secure verification token.
-
-    Returns:
-        raw_token:
-            Sent to the user's email inside the verification URL.
-
-        hashed_token:
-            Stored in MongoDB instead of the raw token.
-
-        expires_at:
-            UTC date and time when the verification link expires.
-    """
-    raw_token = secrets.token_urlsafe(32)
-    hashed_token = _hash_verification_token(raw_token)
-
-    expires_at = _utc_now() + timedelta(
-        hours=EMAIL_VERIFICATION_EXPIRE_HOURS
-    )
-
-    return raw_token, hashed_token, expires_at
+class ActivationRequest(VerificationLink):
+    new_password: SecretStr | None = None
 
 
-def _safe_next_path(next_path: str | None) -> str:
-    """Return a safe internal frontend path for post-verification redirect."""
-    if not next_path:
-        return "/dashboard"
-
-    next_path = next_path.strip()
-
-    # Permit only internal paths such as /courses/course-slug.
-    # Reject protocol-relative URLs such as //malicious-site.com.
-    if not next_path.startswith("/") or next_path.startswith("//"):
-        return "/dashboard"
-
-    if "\\" in next_path or any(ord(c) < 32 for c in next_path):
-        return "/dashboard"
-    return next_path
+@router.post("/register", response_model=MessageResponse, status_code=status.HTTP_201_CREATED)
+async def register(data: RegisterRequest, background_tasks: BackgroundTasks):
+    await activation.create(db, background_tasks, data, UserRole.STUDENT, next_path=data.next)
+    return MessageResponse(message="Registration successful. Check your email to verify your account.")
 
 
-def _build_verification_url(
-    raw_token: str,
-    next_path: str | None = None,
-) -> str:
-    """Build the frontend verification URL with a safe return path."""
-    query = urlencode(
-        {
-            "token": raw_token,
-            "next": _safe_next_path(next_path),
+@router.post("/verification-info")
+async def verification_info(data: VerificationLink):
+    doc = await activation.inspect_link(db, data.token.get_secret_value())
+    return {"password_required": activation.needs_setup(doc)}
+
+
+async def _confirm(token, password=None):
+    doc, setup = await activation.consume(db, token, password)
+    if setup:
+        return {
+            "message": "Email verified and password saved. Sign in to continue.",
+            "sign_in_required": True,
         }
-    )
-    return f"{FRONTEND_URL}/verify-email?{query}"
-
-# -------------------------------------------------------------------
-# Email sender
-# -------------------------------------------------------------------
-
-def send_verification_email(
-    recipient_email: str,
-    recipient_name: str,
-    verification_url: str,
-) -> bool:
-    """
-    Send an email-verification link using Resend.
-    """
-    try:
-        safe_name = html.escape(recipient_name)
-        safe_url = html.escape(verification_url, quote=True)
-        response = resend.Emails.send(
-            {
-                "from": EMAIL_FROM,
-                "to": [recipient_email],
-                "subject": "Verify Your Email Address",
-                "html": f"""
-                <!DOCTYPE html>
-                <html>
-                <body style="
-                    margin: 0;
-                    padding: 0;
-                    background: #f4f4f4;
-                    font-family: Arial, sans-serif;
-                ">
-                    <table
-                        width="100%"
-                        cellpadding="0"
-                        cellspacing="0"
-                    >
-                        <tr>
-                            <td align="center">
-                                <table
-                                    width="600"
-                                    cellpadding="40"
-                                    cellspacing="0"
-                                    style="
-                                        background: #ffffff;
-                                        border-radius: 8px;
-                                        margin-top: 30px;
-                                    "
-                                >
-                                    <tr>
-                                        <td align="center">
-                                            <h1 style="color: #0B5ED7;">
-                                                Orbal Digital Academy
-                                            </h1>
-
-                                            <h2 style="color: #333333;">
-                                                Verify Your Email Address
-                                            </h2>
-
-                                            <p style="
-                                                font-size: 16px;
-                                                color: #555555;
-                                            ">
-                                                Hello
-                                                <strong>
-                                                    {safe_name}
-                                                </strong>,
-                                            </p>
-
-                                            <p style="
-                                                font-size: 16px;
-                                                color: #555555;
-                                                line-height: 1.6;
-                                            ">
-                                                Thank you for registering
-                                                with Orbal Digital Academy.
-                                            </p>
-
-                                            <p style="
-                                                font-size: 16px;
-                                                color: #555555;
-                                                line-height: 1.6;
-                                            ">
-                                                Click the button below to
-                                                verify your email address.
-                                            </p>
-
-                                            <p style="margin: 35px 0;">
-                                                <a
-                                                    href="{safe_url}"
-                                                    style="
-                                                        background: #0B5ED7;
-                                                        color: #ffffff;
-                                                        padding: 14px 28px;
-                                                        text-decoration: none;
-                                                        border-radius: 6px;
-                                                        display: inline-block;
-                                                        font-weight: bold;
-                                                    "
-                                                >
-                                                    Verify Email
-                                                </a>
-                                            </p>
-
-                                            <p style="
-                                                font-size: 14px;
-                                                color: #777777;
-                                            ">
-                                                If the button does not work,
-                                                copy and paste this link into
-                                                your browser:
-                                            </p>
-
-                                            <p style="word-break: break-all;">
-                                                <a href="{safe_url}">
-                                                    {verification_url}
-                                                </a>
-                                            </p>
-
-                                            <hr style="margin: 30px 0;">
-
-                                            <p style="
-                                                font-size: 13px;
-                                                color: #999999;
-                                            ">
-                                                If you did not create this
-                                                account, you can ignore this
-                                                email.
-                                            </p>
-                                        </td>
-                                    </tr>
-                                </table>
-                            </td>
-                        </tr>
-                    </table>
-                </body>
-                </html>
-                """,
-                "text": f"""
-Hello {recipient_name},
-
-Thank you for registering with Orbal Digital Academy.
-
-Verify your email address using this link:
-
-{verification_url}
-
-If you did not create this account, you can ignore this email.
-
-Orbal Digital Academy""",
-            }
-        )
-
-        logger.info(
-            "Verification email sent to %s. Response: %s",
-            recipient_email,
-            response,
-        )
-
-        return True
-
-    except Exception:
-        logger.exception(
-            "Failed to send verification email to %s",
-            recipient_email,
-        )
-        return False
-        
-# -------------------------------------------------------------------
-# Register
-# -------------------------------------------------------------------
-
-@router.post(
-    "/register",
-    response_model=MessageResponse,
-    status_code=status.HTTP_201_CREATED,
-)
-async def register(
-    data: RegisterRequest,
-    background_tasks: BackgroundTasks,
-):
-    email = data.email.strip().lower()
-    name = data.name.strip()
-
-    existing = await db.users.find_one({"email": email})
-
-    if existing:
-        existing_user = User.from_mongo(existing)
-
-        if existing_user.is_verified:
-            raise HTTPException(
-                status_code=status.HTTP_400_BAD_REQUEST,
-                detail="Email already registered",
-            )
-
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail=(
-                "An account with this email already exists but has not "
-                "been verified. Please resend the verification email."
-            ),
-        )
-
-    raw_token, hashed_token, expires_at = (
-        _create_verification_token()
-    )
-
-    user = User(
-        email=email,
-        name=name,
-        password_hash=hash_password(data.password),
-        role=UserRole.STUDENT,
-        is_verified=False,
-        verification_token_hash=hashed_token,
-        verification_token_expires_at=expires_at,
-        verification_sent_at=_utc_now(),
-        verified_at=None,
-    )
-
-    await db.users.insert_one(user.to_mongo())
-
-    verification_url = _build_verification_url(raw_token, data.next)
-
-    background_tasks.add_task(
-        send_verification_email,
-        user.email,
-        user.name,
-        verification_url,
-    )
-
-    return MessageResponse(
-        message=(
-            "Registration successful. A verification link has been sent "
-            "to your email address. Please verify your email before "
-            "logging in."
-        )
-    )
-
-
-# -------------------------------------------------------------------
-# Verify email
-# -------------------------------------------------------------------
-
-@router.get("/verify-email")
-async def verify_email(token: str):
-    token_hash = _hash_verification_token(token)
-
-    user = await db.users.find_one(
-        {"verification_token_hash": token_hash}
-    )
-
-    if not user:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail="Invalid or expired verification link.",
-        )
-
-    result = await db.users.update_one(
-        {"_id": user["_id"], "verification_token_expires_at": {"$gt": _utc_now()}},
-        {
-            "$set": {
-                "is_verified": True,
-                "verified_at": datetime.now(timezone.utc),
-            },
-            "$unset": {
-                "verification_token_hash": "",
-                "verification_token_expires_at": "",
-            },
-        },
-    )
-
-    if result.modified_count == 0 and not user.get("is_verified", False):
-        raise HTTPException(
-            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail="Email verification could not be completed.",
-        )
-
-    # Create the token only after the database has been updated
-    access_token = create_access_token(
-        {
-            "sub": str(user["_id"]),
-            "email": user["email"],
-            "role": user.get("role", "student"),
-        }
-    )
-
+    # Preserve the existing self-registration sign-in and course redirect.
+    role = doc.get("role", "student")
+    token = create_access_token({"sub": str(doc["_id"]), "email": doc["email"], "role": role})
     return {
-        "message": "Email verified successfully.",
-        "access_token": access_token,
+        "message": "Your email has been verified.",
+        "access_token": token,
         "token_type": "bearer",
         "user": {
-            "id": str(user["_id"]),
-            "email": user["email"],
-            "name": user.get("name"),
-            "role": user.get("role", "student"),
+            "id": str(doc["_id"]),
+            "email": doc["email"],
+            "name": doc.get("name"),
+            "role": role,
             "is_verified": True,
         },
     }
 
-# -------------------------------------------------------------------
-# Resend verification email
-# -------------------------------------------------------------------
 
-@router.post(
-    "/resend-verification",
-    response_model=MessageResponse,
-)
-async def resend_verification(
-    data: ResendVerificationRequest,
-    background_tasks: BackgroundTasks,
-):
-    email = data.email.strip().lower()
-
-    document = await db.users.find_one({"email": email})
-
-    # Use a generic message so attackers cannot determine whether
-    # an email address is registered.
-    generic_message = (
-        "If an unverified account exists for this email address, "
-        "a new verification link has been sent."
-    )
-
-    if not document:
-        return MessageResponse(message=generic_message)
-
-    user = User.from_mongo(document)
-
-    if user.is_verified:
-        return MessageResponse(message=generic_message)
-
-    now = _utc_now()
-
-    # Prevent repeated requests within 60 seconds.
-    if user.verification_sent_at:
-        sent_at = user.verification_sent_at
-
-        if sent_at.tzinfo is None:
-            sent_at = sent_at.replace(tzinfo=timezone.utc)
-
-        seconds_since_last_email = (
-            now - sent_at
-        ).total_seconds()
-
-        if seconds_since_last_email < 60:
-            raise HTTPException(
-                status_code=status.HTTP_429_TOO_MANY_REQUESTS,
-                detail=(
-                    "Please wait before requesting another "
-                    "verification email."
-                ),
-            )
-
-    raw_token, hashed_token, expires_at = (
-        _create_verification_token()
-    )
-
-    await db.users.update_one(
-        {"_id": document["_id"]},
-        {
-            "$set": {
-                "verification_token_hash": hashed_token,
-                "verification_token_expires_at": expires_at,
-                "verification_sent_at": now,
-            }
-        },
-    )
-
-    verification_url = _build_verification_url(raw_token, data.next)
-
-    background_tasks.add_task(
-        send_verification_email,
-        user.email,
-        user.name,
-        verification_url,
-    )
-
-    return MessageResponse(message=generic_message)
+@router.post("/verify-email")
+async def activate_account(data: ActivationRequest):
+    password = data.new_password.get_secret_value() if data.new_password is not None else None
+    return await _confirm(data.token.get_secret_value(), password)
 
 
-# -------------------------------------------------------------------
-# Login
-# -------------------------------------------------------------------
+@router.get("/verify-email", deprecated=True)
+async def verify_email(token: str):
+    # Compatibility for old registration clients only. Never completes an invitation.
+    return await _confirm(token)
+
+
+@router.post("/resend-verification", response_model=MessageResponse)
+async def resend_verification(data: ResendVerificationRequest, background_tasks: BackgroundTasks):
+    background_tasks.add_task(activation.public_resend, db, str(data.email).strip().lower(), data.next)
+    return MessageResponse(message=activation.PUBLIC_MESSAGE)
+
 
 @router.post(
     "/login",
@@ -574,10 +187,7 @@ async def login(data: UserLogin):
 
     user = User.from_mongo(document)
 
-    if not verify_password(
-        data.password,
-        user.password_hash,
-    ):
+    if not verify_password(data.password, user.password_hash):
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Invalid email or password",
@@ -631,8 +241,6 @@ async def me(
 # Orbal Digital Academy LMS
 # ============================================================
 
-import html
-from urllib.parse import quote
 
 RESET_TOKEN_EXPIRE_MINUTES = int(
     os.getenv("RESET_TOKEN_EXPIRE_MINUTES", "30")
@@ -909,7 +517,10 @@ async def forgot_password(
     })
 
     # Do not disclose whether the account exists.
-    if not document:
+    if not document or document.get("blocked"):
+        return MessageResponse(message=generic_message)
+    if not document.get("is_verified"):
+        background_tasks.add_task(activation.public_resend, db, email, None)
         return MessageResponse(message=generic_message)
 
     now = _utc_now()
@@ -942,6 +553,7 @@ async def forgot_password(
     result = await db.users.update_one(
         {
             "_id": document["_id"],
+            "is_verified": True, "blocked": {"$ne": True},
             "$or": [
                 {"password_reset_sent_at": {"$exists": False}},
                 {"password_reset_sent_at": {"$lte": cutoff}}
@@ -990,10 +602,10 @@ async def reset_password(data: ResetPasswordRequest):
             detail="Password must contain at least 8 characters."
         )
 
-    if len(data.new_password) > 128:
+    if len(data.new_password.encode("utf-8")) > 72:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
-            detail="Password must not exceed 128 characters."
+            detail="Password must not exceed 72 UTF-8 bytes."
         )
 
     if not data.token or len(data.token) > 256:
@@ -1017,6 +629,7 @@ async def reset_password(data: ResetPasswordRequest):
     # This prevents two requests from using one token.
     result = await db.users.update_one(
         {
+            "is_verified": True, "blocked": {"$ne": True},
             "password_reset_token_hash": token_hash,
             "password_reset_expires_at": {
                 "$gt": now

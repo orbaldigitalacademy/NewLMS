@@ -2,9 +2,11 @@
 from datetime import datetime, timezone
 from uuid import uuid4
 
-from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Query
+from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Query, UploadFile, File, Form
 from pymongo.errors import DuplicateKeyError
 
+from starlette.concurrency import run_in_threadpool
+from services.ai_materials import extract_material, MaterialError, MAX_BYTES, MAX_TOTAL, MAX_FILES
 from auth import require_admin, require_roles
 from database import db
 from models.ai_studio import Assignment, DraftInput, DraftUpdate, InstructorCreate, InstructorPolicy
@@ -112,7 +114,7 @@ async def dashboard(user: User = Depends(staff)):
 @router.get("/ai-courses/drafts")
 async def list_drafts(user: User = Depends(staff), skip: int = Query(0, ge=0), limit: int = Query(50, ge=1, le=100)):
     scope = draft_scope(user)
-    docs = await db.ai_course_drafts.find(scope, {"syllabus": 0, "outline": 0, "job_history": 0}).sort("updated_at", -1).skip(skip).limit(limit).to_list(limit)
+    docs = await db.ai_course_drafts.find(scope, {"syllabus": 0, "outline": 0, "job_history": 0, "materials": 0}).sort("updated_at", -1).skip(skip).limit(limit).to_list(limit)
     return {"items": [public(d) for d in docs], "total": await db.ai_course_drafts.count_documents(scope)}
 
 @router.post("/ai-courses/drafts", status_code=201)
@@ -225,3 +227,44 @@ async def approve_outline(draft_id: str, data: RevisionInput, user: User = Depen
     if not result.matched_count:
         raise HTTPException(409,"Draft changed or generation in progress. Reload the draft.")
     return public(await get_owned_draft(draft_id,user))
+
+
+@router.post("/ai-courses/drafts/{draft_id}/materials")
+async def upload_material(draft_id: str, revision: int = Form(..., ge=1), file: UploadFile = File(...), user: User = Depends(staff)):
+    draft = await get_owned_draft(draft_id, user)
+    if draft["revision"] != revision or (draft.get("job") or {}).get("status") in BUSY:
+        raise HTTPException(409, "Draft changed or generation is active. Refresh first.")
+    existing = draft.get("materials", [])
+    if len(existing) >= MAX_FILES:
+        raise HTTPException(422, "Maximum five materials per draft.")
+    try:
+        raw = await file.read(MAX_BYTES + 1)
+        material = await run_in_threadpool(extract_material, file.filename or "", raw)
+    except MaterialError as exc:
+        raise HTTPException(422, str(exc)) from None
+    finally:
+        await file.close()
+    if any(m["sha256"] == material["sha256"] for m in existing):
+        raise HTTPException(409, "This document is already attached.")
+    if sum(m["characters"] for m in existing) + material["characters"] > MAX_TOTAL:
+        raise HTTPException(422, "Combined source text exceeds 100,000 characters.")
+    material.update(id=str(uuid4()), uploaded_at=now().isoformat())
+    return await save_materials(draft_id, user, revision, existing + [material], draft)
+
+async def save_materials(draft_id, user, revision, materials, draft):
+    updates = {"materials":materials,"updated_at":now().isoformat()}
+    if draft.get("outline"):
+        updates.update(outline_stale=True, outline_status="review", outline_approved_at=None, outline_approved_by=None)
+    result = await db.ai_course_drafts.update_one(editable_filter(draft_id,user,revision), {"$set":updates,"$inc":{"revision":1}})
+    if not result.matched_count:
+        raise HTTPException(409,"Draft changed or generation is active. Refresh first.")
+    return public(await get_owned_draft(draft_id,user))
+
+@router.delete("/ai-courses/drafts/{draft_id}/materials/{material_id}")
+async def remove_material(draft_id: str, material_id: str, revision: int = Query(..., ge=1), user: User = Depends(staff)):
+    draft = await get_owned_draft(draft_id,user)
+    existing = draft.get("materials", [])
+    remaining = [m for m in existing if m["id"] != material_id]
+    if len(remaining) == len(existing):
+        raise HTTPException(404,"Material not found")
+    return await save_materials(draft_id,user,revision,remaining,draft)

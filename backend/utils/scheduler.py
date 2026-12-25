@@ -14,6 +14,7 @@ from apscheduler.schedulers.asyncio import AsyncIOScheduler
 from database import db
 from services.alumni_email_worker import register_alumni_email_worker
 from services.ai_outline_worker import process_outline_job
+from services.ai_lessons import process_lesson_job
 
 logger = logging.getLogger(__name__)
 
@@ -72,6 +73,7 @@ def start_scheduler():
     scheduler.add_job(process_outline_job, trigger="interval", seconds=5,
                       id="orbal_ai_outline", replace_existing=True, max_instances=1, coalesce=True)
 
+    scheduler.add_job(process_lesson_job, trigger="interval", seconds=5, id="orbal_ai_lessons", replace_existing=True, max_instances=1, coalesce=True)
     scheduler.start()
 
     logger.info(

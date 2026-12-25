@@ -42,7 +42,7 @@ async def create_outline_indexes():
 async def expire_jobs():
     stamp = utc().isoformat()
     await db.ai_course_drafts.update_many(
-        {"job.status":"running","job.kind":{"$ne":"lessons"},"job.lease_until":{"$lte":stamp}},
+        {"job.status":"running","job.kind":{"$nin":["lessons","assessment"]},"job.lease_until":{"$lte":stamp}},
         {"$set":{"job.status":"failed","job.finished_at":stamp,
                  "job.error":"Generation interrupted or worker restarted. Retry explicitly; a charge may have occurred.",
                  "updated_at":stamp}, "$inc":{"revision":1}})
@@ -50,7 +50,7 @@ async def expire_jobs():
 async def claim_job():
     current = utc()
     return await db.ai_course_drafts.find_one_and_update(
-        {"status":"draft","job.status":"queued","job.kind":{"$ne":"lessons"}},
+        {"status":"draft","job.status":"queued","job.kind":{"$nin":["lessons","assessment"]}},
         {"$set":{"job.status":"running","job.started_at":current.isoformat(),
                  "job.lease_until":(current+timedelta(seconds=240)).isoformat(),
                  "updated_at":current.isoformat()}},

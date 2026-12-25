@@ -13,6 +13,7 @@ from models import UserRole
 
 from auth import get_current_user
 from database import db
+from services.ai_catalogue import studio_hidden
 from models.course import Course
 from models.payment import Payment, PaymentInitRequest, PaymentInitResponse, PaymentSubmitRequest, PaymentReviewRequest
 from models.user import User
@@ -85,7 +86,7 @@ async def initialize_payment(
         {"_id": data.course_id}
     )
 
-    if not course_doc:
+    if not course_doc or studio_hidden(course_doc):
 
         raise HTTPException(
             status_code=404,
@@ -210,7 +211,7 @@ async def submit_bank_payment(
     # Check that the course exists
     course_doc = await db.courses.find_one({"_id": data.course_id})
 
-    if not course_doc:
+    if not course_doc or studio_hidden(course_doc):
         raise HTTPException(
             status.HTTP_404_NOT_FOUND,
             "Course not found",

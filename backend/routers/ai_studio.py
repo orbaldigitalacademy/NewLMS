@@ -3,7 +3,6 @@ from datetime import datetime, timezone
 from uuid import uuid4
 
 from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Query, UploadFile, File, Form
-from pymongo.errors import DuplicateKeyError
 
 from starlette.concurrency import run_in_threadpool
 from services.ai_materials import extract_material, MaterialError, MAX_BYTES, MAX_TOTAL, MAX_FILES
@@ -11,13 +10,12 @@ from auth import require_admin, require_roles
 from database import db
 from routers.ai_publications import router as publication_router
 from services.ai_publication import approval_digest, create_indexes as create_publication_indexes
-from models.ai_studio import Assignment, DraftInput, DraftUpdate, InstructorCreate, InstructorPolicy
-from models.user import User, UserRole
+from models.ai_studio import Assignment, DraftInput, DraftUpdate, InstructorPolicy
+from models.user import InviteIdentity, User, UserRole
 from models.ai_outline import RevisionInput, OutlineEdit
 from services.ai_outline_provider import config
 from services.ai_outline_worker import BUSY, quota_summary, create_outline_indexes
-from routers.auth import _create_verification_token, _build_verification_url, send_verification_email
-from utils.security import hash_password
+from services import account_activation as activation
 
 router = APIRouter(tags=["instructor-studio"])
 router.include_router(publication_router)
@@ -55,23 +53,10 @@ async def list_instructors(_: User = Depends(require_admin)):
     return [account(d) for d in docs]
 
 @router.post("/admin/instructors", status_code=201)
-async def create_instructor(data: InstructorCreate, background: BackgroundTasks, _: User = Depends(require_admin)):
-    email = str(data.email).lower()
-    if await db.users.find_one({"email": email}):
-        raise HTTPException(409, "Email already registered; use a separate instructor account")
-    raw, hashed, expires = _create_verification_token()
-    user = User(email=email, name=data.name, password_hash=hash_password(data.password),
-                role=UserRole.INSTRUCTOR, is_verified=False,
-                verification_token_hash=hashed, verification_token_expires_at=expires,
-                verification_sent_at=now())
-    doc = user.to_mongo()
-    doc["ai_policy"] = DEFAULT_POLICY.copy()
-    try:
-        await db.users.insert_one(doc)
-    except DuplicateKeyError:
-        raise HTTPException(409, "Account could not be created; email or verification token already exists")
-    background.add_task(send_verification_email, email, data.name, _build_verification_url(raw, "/instructor"))
-    return {"id": user.id, "email": email, "message": "Account created; verification email queued for sending."}
+async def create_instructor(data: InviteIdentity, background: BackgroundTasks, admin: User = Depends(require_admin)):
+    user = await activation.create(db, background, data, UserRole.INSTRUCTOR, actor_id=admin.id)
+    return {"id": user.id, "email": user.email, "message": "Instructor invitation queued."}
+
 
 @router.put("/admin/instructors/{instructor_id}/policy")
 async def set_policy(instructor_id: str, data: InstructorPolicy, _: User = Depends(require_admin)):

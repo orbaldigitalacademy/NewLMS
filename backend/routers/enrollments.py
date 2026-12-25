@@ -10,6 +10,7 @@ from pydantic import BaseModel
 
 from auth import get_current_user
 from database import db
+from services.ai_catalogue import studio_hidden
 from models.course import Course
 from models.enrollment import Enrollment
 from models.user import User
@@ -166,7 +167,7 @@ async def _create_enrollment(
 @router.post("/free", response_model=Enrollment)
 async def enroll_free(data: EnrollRequest, user: User = Depends(get_current_user)):
     doc = await db.courses.find_one({"_id": data.course_id})
-    if not doc:
+    if not doc or studio_hidden(doc):
         raise HTTPException(status.HTTP_404_NOT_FOUND, "Course not found")
     course = Course.from_mongo(doc)
     if course.price > 0:

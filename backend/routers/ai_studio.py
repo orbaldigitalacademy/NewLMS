@@ -277,7 +277,7 @@ async def remove_material(draft_id: str, material_id: str, revision: int = Query
         raise HTTPException(404,"Material not found")
     return await save_materials(draft_id,user,revision,remaining,draft)
 
-from services.ai_lessons import BatchInput, LessonEdit, targets, key
+from services.ai_lessons import BatchInput, LessonEdit, targets, key, snapshot
 
 @router.post('/ai-courses/drafts/{draft_id}/generate-lessons',status_code=202)
 async def enqueue_lessons(draft_id:str,data:BatchInput,user:User=Depends(staff)):
@@ -302,7 +302,10 @@ async def edit_lesson(draft_id:str,module:int,lesson:int,data:LessonEdit,user:Us
     try: targets(d,module,lesson)
     except ValueError as exc: raise HTTPException(422,str(exc)) from None
     path='lesson_content.'+key(module,lesson)
-    result=await db.ai_course_drafts.update_one(editable_filter(draft_id,user,data.revision),{'$set':{path+'.content':data.content.model_dump(),path+'.reviewed':True,path+'.updated_at':now().isoformat()},'$inc':{'revision':1}})
+    old=d.get('lesson_content',{}).get(key(module,lesson))
+    updates={'$set':{path+'.content':data.content.model_dump(),path+'.reviewed':True,path+'.updated_at':now().isoformat()},'$inc':{'revision':1}}
+    if old: updates['$push']={path+'.history':{'$each':[snapshot(old,user.id)],'$slice':-3}}
+    result=await db.ai_course_drafts.update_one(editable_filter(draft_id,user,data.revision),updates)
     if not result.matched_count: raise HTTPException(409,'Draft changed or generation active.')
     return public(await get_owned_draft(draft_id,user))
 
@@ -310,5 +313,18 @@ async def edit_lesson(draft_id:str,module:int,lesson:int,data:LessonEdit,user:Us
 async def clear_lessons(draft_id:str,revision:int=Query(...,ge=1),user:User=Depends(staff)):
     await get_owned_draft(draft_id,user)
     result=await db.ai_course_drafts.update_one(editable_filter(draft_id,user,revision),{'$unset':{'lesson_content':''},'$inc':{'revision':1}})
+    if not result.matched_count: raise HTTPException(409,'Draft changed or generation active.')
+    return public(await get_owned_draft(draft_id,user))
+
+@router.post('/ai-courses/drafts/{draft_id}/lessons/{module}/{lesson}/restore/{version_id}')
+async def restore_lesson(draft_id:str,module:int,lesson:int,version_id:str,data:RevisionInput,user:User=Depends(staff)):
+    d=await get_owned_draft(draft_id,user)
+    if d.get('outline_status')!='approved' or d.get('outline_stale'): raise HTTPException(409,'Approve outline first.')
+    entry=d.get('lesson_content',{}).get(key(module,lesson))
+    if not entry: raise HTTPException(404,'Lesson not found')
+    version=next((v for v in entry.get('history',[]) if v['id']==version_id),None)
+    if not version: raise HTTPException(404,'Version not found')
+    path='lesson_content.'+key(module,lesson)
+    result=await db.ai_course_drafts.update_one(editable_filter(draft_id,user,data.revision),{'$set':{path+'.content':version['content'],path+'.reviewed':False,path+'.updated_at':now().isoformat()},'$push':{path+'.history':{'$each':[snapshot(entry,user.id)],'$slice':-3}},'$inc':{'revision':1}})
     if not result.matched_count: raise HTTPException(409,'Draft changed or generation active.')
     return public(await get_owned_draft(draft_id,user))

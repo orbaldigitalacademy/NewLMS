@@ -90,7 +90,7 @@ async def process_assessment_job():
     await coll.update_many({'job.kind':'assessment','job.status':'running','job.lease_until':{'$lte':stamp}},{'$set':{'job.status':'failed','job.error':'Worker interrupted; retry explicitly.'},'$inc':{'revision':1}})
     cfg=config()
     if not cfg['generation_available']: return
-    d=await coll.find_one_and_update({'status':'draft','job.kind':'assessment','job.status':'queued'},{'$set':{'job.status':'running','job.lease_until':(utc()+timedelta(seconds=240)).isoformat()}},return_document=ReturnDocument.AFTER)
+    d=await coll.find_one_and_update({'status':{'$in':['draft','changes_requested']},'job.kind':'assessment','job.status':'queued'},{'$set':{'job.status':'running','job.lease_until':(utc()+timedelta(seconds=240)).isoformat()}},return_document=ReturnDocument.AFTER)
     if not d:return
     job=d['job']; actor=job['requested_by']; req=job['request']
     filt={'_id':d['_id'],'job.id':job['id'],'job.status':'running','job.lease_until':{'$gt':utc().isoformat()}}

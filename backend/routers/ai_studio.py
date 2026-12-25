@@ -328,3 +328,39 @@ async def restore_lesson(draft_id:str,module:int,lesson:int,version_id:str,data:
     result=await db.ai_course_drafts.update_one(editable_filter(draft_id,user,data.revision),{'$set':{path+'.content':version['content'],path+'.reviewed':False,path+'.updated_at':now().isoformat()},'$push':{path+'.history':{'$each':[snapshot(entry,user.id)],'$slice':-3}},'$inc':{'revision':1}})
     if not result.matched_count: raise HTTPException(409,'Draft changed or generation active.')
     return public(await get_owned_draft(draft_id,user))
+
+from services.ai_assessments import Request as AssessmentRequest, Edit as AssessmentEdit, fingerprint
+
+@router.post('/ai-courses/drafts/{draft_id}/generate-assessment',status_code=202)
+async def enqueue_assessment(draft_id:str,data:AssessmentRequest,user:User=Depends(staff)):
+    d=await get_owned_draft(draft_id,user)
+    if d.get('outline_status')!='approved' or d.get('outline_stale'): raise HTTPException(409,'Approve outline first.')
+    if len(d.get('assessments',[]))>=5: raise HTTPException(409,'Delete an assessment before generating another.')
+    if not config()['generation_available']: raise HTTPException(503,'AI generation disabled.')
+    try: fingerprint(d,data.module)
+    except ValueError as e: raise HTTPException(422,str(e)) from None
+    q=quota_summary(await db.users.find_one({'_id':user.id}))
+    if not q['allowed'] or q['remaining']<1: raise HTTPException(429,'Insufficient allowance.')
+    job={'kind':'assessment','id':str(uuid4()),'status':'queued','requested_by':user.id,'queued_at':now().isoformat(),'request':data.model_dump(exclude={'revision'})}
+    r=await db.ai_course_drafts.update_one(editable_filter(draft_id,user,data.revision),{'$set':{'job':job},'$inc':{'revision':1}})
+    if not r.matched_count: raise HTTPException(409,'Draft changed or generation active.')
+    return public(await get_owned_draft(draft_id,user))
+
+@router.put('/ai-courses/drafts/{draft_id}/assessments/{assessment_id}')
+async def edit_assessment(draft_id:str,assessment_id:str,data:AssessmentEdit,user:User=Depends(staff)):
+    d=await get_owned_draft(draft_id,user)
+    entry=next((a for a in d.get('assessments',[]) if a['id']==assessment_id),None)
+    if not entry: raise HTTPException(404,'Assessment not found.')
+    if data.reviewed:
+        try: valid=d.get('outline_status')=='approved' and not d.get('outline_stale') and fingerprint(d,entry['request']['module'])==entry['fingerprint']
+        except (ValueError,KeyError): valid=False
+        if not valid: raise HTTPException(409,'Teaching content changed; generate a fresh assessment.')
+    r=await db.ai_course_drafts.update_one({**editable_filter(draft_id,user,data.revision),'assessments.id':assessment_id},{'$set':{'assessments.$.assessment':data.assessment.model_dump(),'assessments.$.reviewed':data.reviewed},'$inc':{'revision':1}})
+    if not r.matched_count: raise HTTPException(409,'Draft changed or generation active.')
+    return public(await get_owned_draft(draft_id,user))
+
+@router.delete('/ai-courses/drafts/{draft_id}/assessments/{assessment_id}')
+async def delete_assessment(draft_id:str,assessment_id:str,revision:int=Query(...,ge=1),user:User=Depends(staff)):
+    r=await db.ai_course_drafts.update_one({**editable_filter(draft_id,user,revision),'assessments.id':assessment_id},{'$pull':{'assessments':{'id':assessment_id}},'$inc':{'revision':1}})
+    if not r.matched_count: raise HTTPException(409,'Draft changed or assessment not found.')
+    return public(await get_owned_draft(draft_id,user))

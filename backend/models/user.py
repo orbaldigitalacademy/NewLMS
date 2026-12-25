@@ -69,10 +69,13 @@ class UserLogin(BaseModel):
     password: str
 
 
-class AdminCreateUser(BaseModel):
+class InviteIdentity(BaseModel):
+    # Legacy clients may include a password. The server never uses it.
     email: EmailStr
-    name: str
-    password: str = Field(min_length=6)
+    name: str = Field(min_length=2, max_length=120)
+
+
+class AdminCreateUser(InviteIdentity):
     role: UserRole = UserRole.STUDENT
 
 

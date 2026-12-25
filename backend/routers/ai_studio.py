@@ -1,4 +1,4 @@
-"""Private instructor workspace and Phase 2 curriculum queue."""
+"""Studio authoring, academic review and administrator publication."""
 from datetime import datetime, timezone
 from uuid import uuid4
 
@@ -9,6 +9,8 @@ from starlette.concurrency import run_in_threadpool
 from services.ai_materials import extract_material, MaterialError, MAX_BYTES, MAX_TOTAL, MAX_FILES
 from auth import require_admin, require_roles
 from database import db
+from routers.ai_publications import router as publication_router
+from services.ai_publication import approval_digest, create_indexes as create_publication_indexes
 from models.ai_studio import Assignment, DraftInput, DraftUpdate, InstructorCreate, InstructorPolicy
 from models.user import User, UserRole
 from models.ai_outline import RevisionInput, OutlineEdit
@@ -18,6 +20,7 @@ from routers.auth import _create_verification_token, _build_verification_url, se
 from utils.security import hash_password
 
 router = APIRouter(tags=["instructor-studio"])
+router.include_router(publication_router)
 staff_role = require_roles(UserRole.ADMIN, UserRole.INSTRUCTOR)
 
 async def staff(user: User = Depends(staff_role)):
@@ -43,6 +46,7 @@ async def create_studio_indexes():
     await db.ai_course_drafts.create_index([("owner_id", 1), ("updated_at", -1)])
     await db.courses.create_index("instructor_id")
     await create_outline_indexes()
+    await create_publication_indexes(db)
     await db.ai_course_drafts.create_index([("status", 1), ("updated_at", -1)])
 
 @router.get("/admin/instructors")
@@ -79,6 +83,8 @@ async def set_policy(instructor_id: str, data: InstructorPolicy, _: User = Depen
 
 @router.put("/admin/courses/{course_id}/instructor")
 async def assign_course(course_id: str, data: Assignment, admin: User = Depends(require_admin)):
+    from services.ai_catalogue import assert_manual
+    assert_manual(await db.courses.find_one({"_id":course_id},{"studio_managed":1}))
     if data.instructor_id:
         teacher = await db.users.find_one({"_id": data.instructor_id, "role": "instructor", "blocked": {"$ne": True}, "is_verified": True}, {"name": 1})
         if not teacher:
@@ -86,7 +92,7 @@ async def assign_course(course_id: str, data: Assignment, admin: User = Depends(
         owner, name = data.instructor_id, teacher["name"]
     else:
         owner, name = admin.id, admin.name
-    result = await db.courses.update_one({"_id": course_id}, {"$set": {
+    result = await db.courses.update_one({"_id": course_id, "studio_managed": {"$ne": True}}, {"$set": {
         "instructor_id": owner, "instructor_name": name, "updated_at": now().isoformat(),
         "instructor_assignment_updated_by": admin.id}})
     if not result.matched_count:
@@ -100,7 +106,7 @@ async def admin_settings(_: User = Depends(require_admin)):
 @router.get("/instructor/courses")
 async def instructor_courses(user: User = Depends(staff)):
     scope = {} if user.role == UserRole.ADMIN else {"instructor_id": user.id}
-    docs = await db.courses.find(scope, {"title": 1, "slug": 1, "instructor_id": 1, "instructor_name": 1, "is_published": 1, "duration": 1}).sort("title", 1).to_list(1000)
+    docs = await db.courses.find(scope, {"title": 1, "slug": 1, "studio_managed": 1, "instructor_id": 1, "instructor_name": 1, "is_published": 1, "duration": 1}).sort("title", 1).to_list(1000)
     return [public(d) for d in docs]
 
 @router.get("/instructor/dashboard")
@@ -115,7 +121,7 @@ async def dashboard(user: User = Depends(staff)):
 @router.get("/ai-courses/drafts")
 async def list_drafts(user: User = Depends(staff), skip: int = Query(0, ge=0), limit: int = Query(50, ge=1, le=100)):
     scope = draft_scope(user)
-    docs = await db.ai_course_drafts.find(scope, {"syllabus": 0, "outline": 0, "job_history": 0, "materials": 0, "lesson_content": 0}).sort("updated_at", -1).skip(skip).limit(limit).to_list(limit)
+    docs = await db.ai_course_drafts.find(scope, {"syllabus": 0, "outline": 0, "job_history": 0, "materials": 0, "lesson_content": 0, "assessments": 0, "review_events": 0, "approval_hash": 0}).sort("updated_at", -1).skip(skip).limit(limit).to_list(limit)
     return {"items": [public(d) for d in docs], "total": await db.ai_course_drafts.count_documents(scope)}
 
 @router.post("/ai-courses/drafts", status_code=201)
@@ -378,15 +384,20 @@ class ReviewAction(BaseModel):
     comment: str = Field(default='', max_length=2000)
 
 @router.get('/admin/ai-studio/reviews')
-async def review_queue(_: User=Depends(require_admin), skip:int=Query(0,ge=0), limit:int=Query(30,ge=1,le=100)):
+async def review_queue(_: User=Depends(require_admin), skip:int=Query(0,ge=0), limit:int=Query(30,ge=1,le=100),
+                       state:Literal['all','awaiting_publication','published','withdrawn']=Query('all')):
     scope={'review_events.0':{'$exists':True}}
-    docs=await db.ai_course_drafts.find(scope,{'title':1,'owner_name':1,'status':1,'revision':1,'updated_at':1}).sort('updated_at',-1).skip(skip).limit(limit).to_list(limit)
+    if state == 'awaiting_publication':
+        scope.update({'status':'approved','publication':{'$exists':False}})
+    elif state in ('published','withdrawn'):
+        scope['publication.is_published'] = state == 'published'
+    docs=await db.ai_course_drafts.find(scope,{'title':1,'owner_name':1,'status':1,'revision':1,'updated_at':1,'publication':1}).sort('updated_at',-1).skip(skip).limit(limit).to_list(limit)
     return {'items':[public(d) for d in docs],'total':await db.ai_course_drafts.count_documents(scope)}
 
 @router.get('/ai-courses/review-notifications')
 async def review_notifications(user:User=Depends(staff), skip:int=Query(0,ge=0)):
     scope={**draft_scope(user),'review_events.0':{'$exists':True}}
-    docs=await db.ai_course_drafts.find(scope,{'title':1,'status':1,'review_events':{'$slice':-1}}).sort('updated_at',-1).skip(skip).limit(30).to_list(30)
+    docs=await db.ai_course_drafts.find(scope,{'title':1,'status':1,'publication':1,'review_events':{'$slice':-1}}).sort('updated_at',-1).skip(skip).limit(30).to_list(30)
     return {'items':[public(d) for d in docs]}
 
 @router.post('/ai-courses/drafts/{draft_id}/review')
@@ -408,7 +419,12 @@ async def review_action(draft_id:str,data:ReviewAction,user:User=Depends(staff))
     stamp=now().isoformat()
     event={'id':str(uuid4()),'action':data.action,'from':d['status'],'to':target,'actor_id':user.id,'actor_name':user.name,'comment':data.comment.strip(),'at':stamp,'revision':data.revision+1}
     updates={'status':target,'updated_at':stamp}
-    if target=='approved': updates['approved_revision']=data.revision+1
+    if target=='approved':
+        updates['approved_revision']=data.revision+1
+        updates['approval_hash']=approval_digest({
+            **d, **updates, 'revision':data.revision+1,
+            'review_events':[*d.get('review_events',[]),event]
+        })
     result=await db.ai_course_drafts.update_one({'_id':draft_id,**draft_scope(user),'revision':data.revision,'status':d['status'],'job.status':{'$nin':list(BUSY)}},{'$set':updates,'$inc':{'revision':1},'$push':{'review_events':event}})
     if not result.matched_count: raise HTTPException(409,'Draft changed; refresh before reviewing')
     return public(await get_owned_draft(draft_id,user))

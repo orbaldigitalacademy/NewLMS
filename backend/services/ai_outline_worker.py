@@ -50,7 +50,7 @@ async def expire_jobs():
 async def claim_job():
     current = utc()
     return await db.ai_course_drafts.find_one_and_update(
-        {"status":"draft","job.status":"queued","job.kind":{"$nin":["lessons","assessment"]}},
+        {"status":{"$in":["draft","changes_requested"]},"job.status":"queued","job.kind":{"$nin":["lessons","assessment"]}},
         {"$set":{"job.status":"running","job.started_at":current.isoformat(),
                  "job.lease_until":(current+timedelta(seconds=240)).isoformat(),
                  "updated_at":current.isoformat()}},

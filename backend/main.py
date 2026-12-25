@@ -22,6 +22,10 @@ from routers.alumni_networking import (
 )
 from routers.payments import create_payment_indexes
 from routers.enrollment_offers import router as enrollment_offers_router
+from routers.ai_studio import (
+    router as studio_router,
+    create_studio_indexes,
+)
 
 
 ROOT_DIR = Path(__file__).parent
@@ -402,6 +406,7 @@ async def lifespan(_app: FastAPI):
         unique=True
     )
     await create_payment_indexes()
+    await create_studio_indexes()
     await create_alumni_indexes()
     print("Alumni profiles and email queue indexes initialized")
     
@@ -484,3 +489,8 @@ app.include_router(fx_router, prefix="/api")
 app.include_router(alumni.router, prefix="/api")
 app.include_router(alumni_management_router, prefix="/api")
 app.include_router( alumni_networking_router, prefix="/api")
+# Instructor and AI Course Studio routes
+app.include_router(
+    studio_router,
+    prefix="/api"
+)

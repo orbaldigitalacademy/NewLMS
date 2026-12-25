@@ -13,6 +13,14 @@ class LessonResource(BaseModel):
 
 
 class Lesson(BaseDocument):
+    studio_managed: bool = False
+    module_id: Optional[str] = None
+    module_title: Optional[str] = None
+    module_number: Optional[int] = None
+    lesson_number: Optional[int] = None
+    start_week: Optional[int] = None
+    end_week: Optional[int] = None
+    learning_objectives: List[str] = Field(default_factory=list)
     course_id: str
     title: str
     description: Optional[str] = None

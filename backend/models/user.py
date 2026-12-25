@@ -35,6 +35,14 @@ class User(BaseDocument):
         default_factory=lambda: datetime.now(timezone.utc)
     )
 
+    def to_mongo(self) -> dict:
+        """Preserve BaseDocument's Mongo ID mapping and native BSON timestamps."""
+        doc = super().to_mongo()
+        # A unique sparse index skips missing fields, but indexes explicit nulls.
+        if doc.get("verification_token_hash") is None:
+            doc.pop("verification_token_hash", None)
+        return doc
+
 
 class UserPublic(BaseModel):
     id: str
@@ -72,10 +80,3 @@ class AuthResponse(BaseModel):
     access_token: str
     token_type: str = "bearer"
     user: UserPublic
-    
-def to_mongo(self) -> dict:
-    return self.model_dump(mode="json")
-
-    @classmethod
-    def from_mongo(cls, document: dict):
-        return cls(**document)

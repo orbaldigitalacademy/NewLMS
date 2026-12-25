@@ -114,7 +114,7 @@ async def dashboard(user: User = Depends(staff)):
 @router.get("/ai-courses/drafts")
 async def list_drafts(user: User = Depends(staff), skip: int = Query(0, ge=0), limit: int = Query(50, ge=1, le=100)):
     scope = draft_scope(user)
-    docs = await db.ai_course_drafts.find(scope, {"syllabus": 0, "outline": 0, "job_history": 0, "materials": 0}).sort("updated_at", -1).skip(skip).limit(limit).to_list(limit)
+    docs = await db.ai_course_drafts.find(scope, {"syllabus": 0, "outline": 0, "job_history": 0, "materials": 0, "lesson_content": 0}).sort("updated_at", -1).skip(skip).limit(limit).to_list(limit)
     return {"items": [public(d) for d in docs], "total": await db.ai_course_drafts.count_documents(scope)}
 
 @router.post("/ai-courses/drafts", status_code=201)
@@ -138,6 +138,8 @@ async def read_draft(draft_id: str, user: User = Depends(staff)):
 @router.put("/ai-courses/drafts/{draft_id}")
 async def update_draft(draft_id: str, data: DraftUpdate, user: User = Depends(staff)):
     previous = await get_owned_draft(draft_id, user)
+    if previous.get("lesson_content"):
+        raise HTTPException(409,"Export or clear lesson content before changing curriculum or sources.")
     values = data.model_dump(exclude={"revision"})
     updates = {**values, "updated_at": now().isoformat()}
     if previous.get("outline") and any(previous.get(k) != v for k,v in values.items()):
@@ -169,6 +171,8 @@ def editable_filter(draft_id, user, revision):
 @router.post("/ai-courses/drafts/{draft_id}/generate-outline", status_code=202)
 async def enqueue_outline(draft_id: str, data: RevisionInput, user: User = Depends(staff)):
     draft = await get_owned_draft(draft_id,user)
+    if draft.get("lesson_content"):
+        raise HTTPException(409,"Export or clear lesson content before changing curriculum or sources.")
     if not config()["generation_available"]:
         raise HTTPException(503,"AI generation is not configured or enabled")
     account_doc = await db.users.find_one({"_id":user.id},{"ai_policy":1,"ai_outline_usage":1})
@@ -202,6 +206,8 @@ async def cancel_outline(draft_id: str, data: RevisionInput, user: User = Depend
 @router.put("/ai-courses/drafts/{draft_id}/outline")
 async def edit_outline(draft_id: str, data: OutlineEdit, user: User = Depends(staff)):
     draft = await get_owned_draft(draft_id,user)
+    if draft.get("lesson_content"):
+        raise HTTPException(409,"Export or clear lesson content before changing curriculum or sources.")
     try:
         data.outline.validate_weeks(draft["duration_weeks"])
     except ValueError as exc:
@@ -252,6 +258,8 @@ async def upload_material(draft_id: str, revision: int = Form(..., ge=1), file: 
     return await save_materials(draft_id, user, revision, existing + [material], draft)
 
 async def save_materials(draft_id, user, revision, materials, draft):
+    if draft.get("lesson_content"):
+        raise HTTPException(409,"Export or clear lesson content before changing curriculum or sources.")
     updates = {"materials":materials,"updated_at":now().isoformat()}
     if draft.get("outline"):
         updates.update(outline_stale=True, outline_status="review", outline_approved_at=None, outline_approved_by=None)
@@ -268,3 +276,39 @@ async def remove_material(draft_id: str, material_id: str, revision: int = Query
     if len(remaining) == len(existing):
         raise HTTPException(404,"Material not found")
     return await save_materials(draft_id,user,revision,remaining,draft)
+
+from services.ai_lessons import BatchInput, LessonEdit, targets, key
+
+@router.post('/ai-courses/drafts/{draft_id}/generate-lessons',status_code=202)
+async def enqueue_lessons(draft_id:str,data:BatchInput,user:User=Depends(staff)):
+    d=await get_owned_draft(draft_id,user)
+    if d.get('outline_status')!='approved' or d.get('outline_stale'): raise HTTPException(409,'Approve the current outline first.')
+    if not config()['generation_available']: raise HTTPException(503,'AI generation disabled.')
+    try: selected=targets(d,data.module,data.lesson)
+    except ValueError as exc: raise HTTPException(422,str(exc)) from None
+    if not data.replace: selected=[(i,j) for i,j in selected if key(i,j) not in d.get('lesson_content',{})]
+    if not selected: raise HTTPException(409,'No missing lessons; explicitly select replacement to regenerate.')
+    q=quota_summary(await db.users.find_one({'_id':user.id}))
+    if not q['allowed'] or q['remaining']<len(selected): raise HTTPException(429,'Insufficient monthly generation allowance for this batch.')
+    job={'kind':'lessons','id':str(uuid4()),'status':'queued','requested_by':user.id,'queued_at':now().isoformat(),'pending':selected,'total':len(selected),'completed':0,'error':None}
+    result=await db.ai_course_drafts.update_one(editable_filter(draft_id,user,data.revision),{'$set':{'job':job},'$inc':{'revision':1}})
+    if not result.matched_count: raise HTTPException(409,'Draft changed or generation active.')
+    return public(await get_owned_draft(draft_id,user))
+
+@router.put('/ai-courses/drafts/{draft_id}/lessons/{module}/{lesson}')
+async def edit_lesson(draft_id:str,module:int,lesson:int,data:LessonEdit,user:User=Depends(staff)):
+    d=await get_owned_draft(draft_id,user)
+    if d.get('outline_status')!='approved' or d.get('outline_stale'): raise HTTPException(409,'Approve the current outline first.')
+    try: targets(d,module,lesson)
+    except ValueError as exc: raise HTTPException(422,str(exc)) from None
+    path='lesson_content.'+key(module,lesson)
+    result=await db.ai_course_drafts.update_one(editable_filter(draft_id,user,data.revision),{'$set':{path+'.content':data.content.model_dump(),path+'.reviewed':True,path+'.updated_at':now().isoformat()},'$inc':{'revision':1}})
+    if not result.matched_count: raise HTTPException(409,'Draft changed or generation active.')
+    return public(await get_owned_draft(draft_id,user))
+
+@router.delete('/ai-courses/drafts/{draft_id}/lesson-content')
+async def clear_lessons(draft_id:str,revision:int=Query(...,ge=1),user:User=Depends(staff)):
+    await get_owned_draft(draft_id,user)
+    result=await db.ai_course_drafts.update_one(editable_filter(draft_id,user,revision),{'$unset':{'lesson_content':''},'$inc':{'revision':1}})
+    if not result.matched_count: raise HTTPException(409,'Draft changed or generation active.')
+    return public(await get_owned_draft(draft_id,user))

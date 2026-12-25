@@ -131,6 +131,10 @@ class Course(BaseDocument):
 
     is_published: bool = False
     enrollment_count: int = 0
+    # Output only. Manual create/update inputs cannot set release ownership.
+    studio_managed: bool = False
+    module_count: int = 0
+    lesson_count: int = 0
 
     # ---- string-list sections ----
     learning_outcomes: List[str] = Field(default_factory=list)

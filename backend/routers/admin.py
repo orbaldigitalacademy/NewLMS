@@ -3,11 +3,13 @@
 Implements every `/admin/*` endpoint referenced in the frontend `api.js`.
 """
 from datetime import datetime, timezone
-from typing import List, Optional
-from fastapi import APIRouter, Depends, HTTPException, Query, status
+from typing import List, Literal, Optional
+from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Query, Response, status
+import re
 
 from auth import require_admin
 from database import db
+from services.ai_catalogue import studio_hidden
 from models.course import Course
 from models.enrollment import AdminEnrollRequest
 from models.enrollment import Enrollment
@@ -15,9 +17,7 @@ from models.payment import Payment, PaymentReviewRequest
 from models.testimonial import Testimonial
 from models.user import (AdminCreateUser, User, UserPublic, UserRole,)
 from routers.enrollments import _create_enrollment
-from utils.security import hash_password
-
-from datetime import datetime, timezone
+from services import account_activation as activation
 from pydantic import BaseModel
 
 
@@ -25,7 +25,7 @@ router = APIRouter(prefix="/admin", tags=["admin"])
 
 class EnrollmentDateUpdate(BaseModel):
     enrollment_date: str
-    
+
 def _now_iso() -> str:
     return datetime.now(timezone.utc).isoformat()
 
@@ -40,6 +40,8 @@ def _to_public(user: User) -> UserPublic:
         avatar_url=user.avatar_url,
         bio=user.bio,
         blocked=user.blocked,
+        is_verified=user.is_verified,
+        verified_at=user.verified_at,
         created_at=user.created_at,
     )
 
@@ -92,28 +94,97 @@ async def list_users(_: User = Depends(require_admin)):
 
 @router.get("/students", response_model=List[UserPublic])
 async def list_students(_: User = Depends(require_admin)):
-    docs = (
-        await db.users.find({"role": UserRole.STUDENT.value})
-        .sort("created_at", -1)
-        .to_list(1000)
-    )
+    docs = await db.users.find({"role": UserRole.STUDENT.value}).sort("created_at", -1).to_list(1000)
     return [_to_public(User.from_mongo(d)) for d in docs]
 
 
 @router.post("/users", response_model=UserPublic, status_code=status.HTTP_201_CREATED)
-async def create_user(payload: AdminCreateUser, _: User = Depends(require_admin)):
-    email = payload.email.lower()
-    if await db.users.find_one({"email": email}):
-        raise HTTPException(status.HTTP_400_BAD_REQUEST, "Email already registered")
-
-    user = User(
-        email=email,
-        name=payload.name,
-        password_hash=hash_password(payload.password),
-        role=payload.role,
-    )
-    await db.users.insert_one(user.to_mongo())
+async def create_user(
+    payload: AdminCreateUser, background: BackgroundTasks, current: User = Depends(require_admin)
+):
+    user = await activation.create(db, background, payload, payload.role, actor_id=current.id)
     return _to_public(user)
+
+
+@router.post("/users/{user_id}/resend-verification", status_code=202)
+async def resend_user_verification(
+    user_id: str, background: BackgroundTasks, current: User = Depends(require_admin)
+):
+    result = await activation.rotate(db, {"_id": user_id}, current.id)
+    if not result:
+        raise HTTPException(
+            409, "Only an unblocked account awaiting verification can receive another link."
+        )
+    background.add_task(activation.deliver, db, *result, None)
+    return {
+        "message": "Verification email queued. Only the newest link will work.",
+        "retry_after": activation.COOLDOWN_SECONDS,
+    }
+
+
+@router.get("/verification")
+async def verification_status(
+    response: Response,
+    state: Literal["pending", "verified", "all"] = "all",
+    q: str = Query("", max_length=120),
+    skip: int = Query(0, ge=0),
+    limit: int = Query(20, ge=1, le=100),
+    _: User = Depends(require_admin),
+):
+    response.headers["Cache-Control"] = "private, no-store"
+    match = {}
+    if state != "all":
+        match["is_verified"] = True if state == "verified" else {"$ne": True}
+    if q.strip():
+        match["$or"] = [
+            {k: {"$regex": re.escape(q.strip()), "$options": "i"}} for k in ("name", "email")
+        ]
+    # Explicit allowlist. Never include hashes, reset material or links in a roster.
+    fields = {
+        k: 1
+        for k in (
+            "name",
+            "role",
+            "email",
+            "is_verified",
+            "blocked",
+            "verified_at",
+            "verification_sent_at",
+            "verification_delivery",
+            "verification_token_expires_at",
+        )
+    }
+    docs = (
+        await db.users.find(match, fields)
+        .sort([("created_at", -1), ("_id", 1)])
+        .skip(skip)
+        .limit(limit)
+        .to_list(limit)
+    )
+    rows = []
+    for doc in docs:
+        expiry = activation.utc(doc.get("verification_token_expires_at"))
+        rows.append(
+            {
+                "id": str(doc["_id"]),
+                "name": doc.get("name", ""),
+                "email": doc.get("email", ""),
+                "role": doc.get("role", "student"),
+                "is_verified": doc.get("is_verified") is True,
+                "blocked": bool(doc.get("blocked")),
+                "verified_at": activation.utc(doc.get("verified_at")),
+                "last_requested_at": activation.utc(doc.get("verification_sent_at")),
+                "delivery": doc.get("verification_delivery") or "unknown",
+                "expired": bool(expiry and expiry <= activation.now()),
+                "retry_after": activation.retry_after(doc),
+            }
+        )
+    return {
+        "items": rows,
+        "total": await db.users.count_documents(match),
+        "pending": await db.users.count_documents({"is_verified": {"$ne": True}}),
+        "verified": await db.users.count_documents({"is_verified": True}),
+    }
 
 
 @router.delete("/users/{user_id}")
@@ -175,7 +246,7 @@ async def admin_enroll(payload: AdminEnrollRequest, _: User = Depends(require_ad
     course_doc = await db.courses.find_one({"_id": payload.course_id})
     if not user_doc:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "User not found")
-    if not course_doc:
+    if not course_doc or studio_hidden(course_doc):
         raise HTTPException(status.HTTP_404_NOT_FOUND, "Course not found")
 
     enrollment = await _create_enrollment(

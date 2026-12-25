@@ -58,7 +58,7 @@ async def process_lesson_job():
     await coll.update_many({'job.kind':'lessons','job.status':'running','job.lease_until':{'$lte':stamp}},{'$set':{'job.status':'failed','job.error':'Worker interrupted; retry missing lessons explicitly. A charge may have occurred.'},'$inc':{'revision':1}})
     cfg=config()
     if not cfg['generation_available']: return
-    d=await coll.find_one_and_update({'job.kind':'lessons','job.status':'queued','status':'draft'},{'$set':{'job.status':'running','job.lease_until':(utc()+timedelta(seconds=240)).isoformat()}},sort=[('job.queued_at',1)],return_document=ReturnDocument.AFTER)
+    d=await coll.find_one_and_update({'job.kind':'lessons','job.status':'queued','status':{'$in':['draft','changes_requested']}},{'$set':{'job.status':'running','job.lease_until':(utc()+timedelta(seconds=240)).isoformat()}},sort=[('job.queued_at',1)],return_document=ReturnDocument.AFTER)
     if not d:return
     job=d['job']; actor=job['requested_by']; i,j=job['pending'][0]
     filt={'_id':d['_id'],'job.id':job['id'],'job.status':'running','job.lease_until':{'$gt':utc().isoformat()}}

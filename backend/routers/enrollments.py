@@ -15,6 +15,7 @@ from models.course import Course
 from models.enrollment import Enrollment
 from models.user import User
 from services.certificate_service import generate_certificate_pdf
+from services.studio_exams import certificate_ok
 from services.alumni_service import activate_alumni
 import logging
 
@@ -372,7 +373,7 @@ async def download_certificate(
         "passed": True
     })
 
-    if not passed_attempt:
+    if not passed_attempt or not await certificate_ok(db,final_quiz_doc,enrollment_doc,passed_attempt):
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="You must pass the Final Assessment before downloading your certificate."
@@ -512,7 +513,7 @@ async def certificate_eligibility(
             "passed": True
         })
 
-        final_passed = passed_attempt is not None
+        final_passed = passed_attempt is not None and await certificate_ok(db,final_quiz_doc,enrollment_doc,passed_attempt)
 
     eligible = bool(
         enrollment.is_completed and final_passed

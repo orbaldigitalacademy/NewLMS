@@ -77,6 +77,7 @@ class Quiz(BaseModel):
     passing_score: float = 70.0
     max_attempts: int = 3
     is_published: bool = True
+    studio_managed: bool = False
     created_at: datetime = Field(default_factory=utc_now)
     updated_at: datetime = Field(default_factory=utc_now)
 
@@ -103,6 +104,7 @@ class Quiz(BaseModel):
     def from_mongo(cls, doc):
         return cls(
             id=doc["_id"],
+            studio_managed=doc.get("studio_managed",False),
             title=doc["title"],
             description=doc.get("description"),
             quiz_type=doc.get("quiz_type", "lesson"),
@@ -121,6 +123,7 @@ class Quiz(BaseModel):
 
 
 class QuizSubmitRequest(BaseModel):
+    session_id: str | None = None
     answers: dict[str, str]
 
 

@@ -1,4 +1,5 @@
 """Bounded, structured curriculum data; not full lesson content."""
+
 from typing import Annotated
 from pydantic import Field, StringConstraints, model_validator
 from models.ai_studio import StrictModel
@@ -6,11 +7,13 @@ from models.ai_studio import StrictModel
 Title = Annotated[str, StringConstraints(min_length=2, max_length=200)]
 Detail = Annotated[str, StringConstraints(min_length=2, max_length=600)]
 
+
 class LessonOutline(StrictModel):
     title: Title
     summary: Detail
     objectives: list[Detail] = Field(min_length=1, max_length=4)
     minutes: int = Field(ge=5, le=480)
+
 
 class ModuleOutline(StrictModel):
     title: Title
@@ -25,6 +28,7 @@ class ModuleOutline(StrictModel):
         if self.end_week < self.start_week:
             raise ValueError("Module end week precedes start week")
         return self
+
 
 class CourseOutline(StrictModel):
     title: Title
@@ -46,8 +50,24 @@ class CourseOutline(StrictModel):
             raise ValueError("Maximum 72 lessons per outline")
         return self
 
+
 class RevisionInput(StrictModel):
     revision: int = Field(ge=1)
 
+
+# Keep the generation schema and sealed outline free of transport metadata.
+class SavedLesson(LessonOutline):
+    stable_id: str | None = None
+
+
+class SavedModule(ModuleOutline):
+    stable_id: str | None = None
+    lessons: list[SavedLesson] = Field(min_length=1, max_length=8)
+
+
+class SavedOutline(CourseOutline):
+    modules: list[SavedModule] = Field(min_length=1, max_length=24)
+
+
 class OutlineEdit(RevisionInput):
-    outline: CourseOutline
+    outline: SavedOutline

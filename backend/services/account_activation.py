@@ -9,6 +9,7 @@ import os
 import re
 import secrets
 from datetime import datetime, timedelta, timezone
+from importlib.util import find_spec
 from math import ceil
 from urllib.parse import urlencode, urlsplit
 from uuid import uuid4
@@ -19,7 +20,6 @@ from pymongo import ReturnDocument
 from pymongo.errors import DuplicateKeyError
 from starlette.concurrency import run_in_threadpool
 
-from models.ai_studio import InstructorPolicy
 from models.user import User, UserRole
 from utils.security import hash_password
 
@@ -211,7 +211,11 @@ async def create(db, background, data, role, actor_id=None, next_path=None):
         password_hash=await run_in_threadpool(hash_password, secret),
     )
     doc = user.to_mongo()
-    if role == UserRole.INSTRUCTOR:
+    # The original LMS has an instructor role but no AI Studio package.
+    # Keep authentication independent of Studio and use its real policy when installed.
+    if role == UserRole.INSTRUCTOR and find_spec("models.ai_studio") is not None:
+        from models.ai_studio import InstructorPolicy
+
         doc["ai_policy"] = InstructorPolicy().model_dump()
     raw, fields = issue(email, kind, actor_id or "registration", now())
     doc.update(fields)

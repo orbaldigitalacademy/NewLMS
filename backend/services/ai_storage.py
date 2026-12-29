@@ -1,53 +1,62 @@
-"""Non-destructive Phase 7B shadow storage. Legacy drafts remain authoritative."""
-from uuid import UUID, uuid5
+"""Verify shadow snapshots against authoritative Phase 7A drafts. No live cutover."""
 from copy import deepcopy
-import hashlib
-import json
+from services.ai_storage import split_draft
 
-NS = UUID('c3b7f062-209a-4d77-a818-78c143805b51')
 
-def stable_id(draft_id, key):
-    return str(uuid5(NS, f'{draft_id}:{key}'))
+def reconstruct(rows):
+    manifest = rows['ai_storage_manifests'][0]['payload']
+    contents = {}
+    by_id = {}
+    for row in rows['ai_lesson_contents']:
+        p = row['payload']; entry = deepcopy(p['entry'])
+        contents[p['legacy_key']] = entry
+        by_id[p['lesson_id']] = entry
+    for row in sorted(rows['ai_lesson_versions'], key=lambda r:r['payload']['position']):
+        p = row['payload']; by_id[p['lesson_id']].setdefault('history', []).append(deepcopy(p['version']))
+    def ordered(name):
+        return [deepcopy(r['payload']['entry']) for r in sorted(rows[name], key=lambda r:r['payload']['position'])]
+    return {'outline':deepcopy(manifest['outline']), 'lesson_content':contents,
+            'assessments':ordered('ai_assessments'), 'review_events':ordered('ai_review_audit'),
+            'status':manifest['status'], 'approved_revision':manifest['approved_revision']}
 
-def split_draft(draft):
-    did = str(draft['_id'])
-    revision = draft['revision']
-    prefix = f'{did}:{revision}'
-    rows = {k: [] for k in ('ai_lesson_contents','ai_lesson_versions','ai_assessments','ai_review_audit','ai_storage_manifests')}
-    outline = deepcopy(draft.get('outline') or {})
-    seen = set()
-    def row(kind, key, payload):
-        rows[kind].append({'_id': stable_id(prefix, kind+':'+key), 'draft_id': did, 'source_revision': revision, 'payload': deepcopy(payload)})
-    for i, module in enumerate(outline.get('modules', [])):
-        module['stable_id'] = module.get('stable_id') or stable_id(did, f'm{i}')
-        for j, lesson in enumerate(module.get('lessons', [])):
-            key = f'm{i}_l{j}'
-            lid = lesson.get('stable_id') or stable_id(did, key)
-            if lid in seen: raise ValueError('Duplicate lesson identifier')
-            seen.add(lid); lesson['stable_id'] = lid
-            entry = deepcopy(draft.get('lesson_content', {}).get(key))
-            if entry is not None:
-                history = entry.pop('history', [])
-                row('ai_lesson_contents', lid, {'lesson_id':lid,'legacy_key':key,'entry':entry})
-                for n, version in enumerate(history):
-                    row('ai_lesson_versions', f'{lid}:{n}', {'lesson_id':lid,'position':n,'version':version})
-    valid = {f'm{i}_l{j}' for i,m in enumerate(outline.get('modules',[])) for j,_ in enumerate(m.get('lessons',[]))}
-    if set(draft.get('lesson_content',{}))-valid: raise ValueError('Orphaned lesson content; migration stopped')
-    for n,a in enumerate(draft.get('assessments',[])): row('ai_assessments',str(n),{'position':n,'entry':a})
-    for n,e in enumerate(draft.get('review_events',[])): row('ai_review_audit',str(n),{'position':n,'entry':e})
-    counts={k:len(v) for k,v in rows.items() if k!='ai_storage_manifests'}
-    row('ai_storage_manifests','manifest',{'outline':outline,'counts':counts,'status':draft.get('status'),'approved_revision':draft.get('approved_revision')})
-    return rows
 
-async def copy_snapshot(db, draft):
-    rows=split_draft(draft)
-    for name, docs in rows.items():
-        if name=='ai_storage_manifests': continue
+def verify_roundtrip(draft, rows):
+    if rows != split_draft(draft): raise ValueError('Snapshot does not match source')
+    restored = reconstruct(rows)
+    original = deepcopy(draft.get('lesson_content') or {})
+    for entries in (original, restored['lesson_content']):
+        for entry in entries.values():
+            if not entry.get('history'): entry.pop('history', None)
+    if original != restored['lesson_content']: raise ValueError('Lesson roundtrip mismatch')
+    for key in ('assessments','review_events'):
+        if (draft.get(key) or []) != restored[key]: raise ValueError(key+' mismatch')
+    return restored
+
+
+async def verify_snapshot(db, draft):
+    expected = split_draft(draft)
+    actual = {}
+    for name, docs in expected.items():
+        actual[name] = []
         for doc in docs:
-            await db[name].replace_one({'_id':doc['_id']},doc,upsert=True)
-            if await db[name].find_one({'_id':doc['_id']}) != doc: raise RuntimeError('Read-back mismatch')
-    current=await db.ai_course_drafts.find_one({'_id':draft['_id']},{'revision':1})
-    if not current or current['revision']!=draft['revision']: raise RuntimeError('Source changed; rerun snapshot')
-    manifest=rows['ai_storage_manifests'][0]
-    await db.ai_storage_manifests.replace_one({'_id':manifest['_id']},manifest,upsert=True)
-    return manifest
+            found = await db[name].find_one({'_id':doc['_id']})
+            if found != doc: raise ValueError(f'{name}: missing or changed record')
+            actual[name].append(found)
+        count = await db[name].count_documents({'draft_id':str(draft['_id']), 'source_revision':draft['revision']})
+        if count != len(docs): raise ValueError(f'{name}: unexpected record count')
+    verify_roundtrip(draft, actual)
+    current = await db.ai_course_drafts.find_one({'_id':draft['_id']})
+    if current != draft: raise ValueError('Source changed during verification')
+    return {name:len(docs) for name,docs in actual.items()}
+
+
+async def discard_shadow(db, draft):
+    """Only discard verified current-revision shadow copies, never authoritative data.
+    Requires all writers stopped. Manifest removed first so partial cleanup is not valid.
+    """
+    await verify_snapshot(db,draft)
+    rows = split_draft(draft)
+    for name in ['ai_storage_manifests','ai_lesson_versions','ai_lesson_contents','ai_assessments','ai_review_audit']:
+        for doc in rows[name]:
+            result = await db[name].delete_one(doc)
+            if result.deleted_count != 1: raise RuntimeError('Cleanup interrupted; inspect remaining shadow records')

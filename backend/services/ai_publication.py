@@ -23,6 +23,7 @@ from pymongo.errors import BulkWriteError, DuplicateKeyError, PyMongoError
 from pymongo.read_concern import ReadConcern
 from pymongo.write_concern import WriteConcern
 
+from services import studio_store as store
 from models.course import Course
 from models.lesson import Lesson
 from models.ai_outline import CourseOutline
@@ -77,6 +78,7 @@ def approval_digest(d):
                 "approved_revision",
                 "review_events",
             )
+            + (("approval_format", "studio_ids") if d.get("approval_format") == 2 else ())
         }
     )
 
@@ -169,9 +171,7 @@ def check_approval(d, revision):
                 and previous < event["revision"] <= revision
             )
             state, previous = target, event["revision"]
-        guard(
-            state == "approved" and previous == revision and d["owner_id"] and d["owner_name"].strip()
-        )
+        guard(state == "approved" and previous == revision and d["owner_id"] and d["owner_name"].strip())
         if "approval_hash" in d:
             guard(
                 d["approval_hash"] == approval_digest(d),
@@ -193,9 +193,7 @@ def check_approval(d, revision):
                     ),
                     "A lesson has an empty student section.",
                 )
-        guard(
-            set(d["lesson_content"]) == expected, "Lesson content does not match the approved outline."
-        )
+        guard(set(d["lesson_content"]) == expected, "Lesson content does not match the approved outline.")
         for a in d["assessments"]:
             scope = a["request"]["module"]
             guard(scope is None or (type(scope) is int and 0 <= scope < len(outline.modules)))
@@ -233,12 +231,12 @@ def render_release(d, listing):
     root = re.sub(r"[^a-z0-9]+", "-", outline.title.lower()).strip("-")[:44].strip("-") or "course"
     lessons = []
     for i, module in enumerate(outline.modules):
-        mid = source_id(did, f"m{i}")
+        mid = store.layout(d)[i]["id"]
         for j, item in enumerate(module.lessons):
             key = f"m{i}_l{j}"
             body = d["lesson_content"][key]["content"]
             row = Lesson(
-                id=source_id(did, key),
+                id=store.layout(d)[i]["lessons"][j],
                 course_id=cid,
                 title=item.title,
                 description=item.summary,
@@ -333,7 +331,7 @@ async def create_indexes(db):
 
 
 async def source(db, did, actor, session=None):
-    d = await db.ai_course_drafts.find_one({"_id": did}, session=session)
+    d = await store.read(db, {"_id": did}, session=session)
     if not d:
         raise HTTPException(404, "Course draft not found.")
     if d.get("owner_id") == actor.id:
@@ -369,6 +367,20 @@ async def preview(db, did, actor, listing):
     }
 
 
+def check_cache_limit(exc):
+    # A large migration may fail at the bulk write or at commit (MongoDB code 388).
+    # Never relay a driver message, which can contain private document content.
+    if getattr(exc, "code", None) == 388 or (
+        isinstance(exc, BulkWriteError)
+        and any(error.get("code") == 388 for error in (exc.details or {}).get("writeErrors", []))
+    ):
+        raise HTTPException(
+            503,
+            "This transaction exceeded the MongoDB storage engine cache. "
+            "Ask an administrator to check database capacity before retrying.",
+        ) from None
+
+
 async def transaction(db, callback):
     try:
         async with await db.client.start_session() as session:
@@ -379,17 +391,17 @@ async def transaction(db, callback):
                 read_preference=ReadPreference.PRIMARY,
             )
     except (DuplicateKeyError, BulkWriteError) as exc:
+        check_cache_limit(exc)
         # Bulk inserts wrap a duplicate key instead of raising DuplicateKeyError.
         if isinstance(exc, DuplicateKeyError) or any(
             error.get("code") == 11000 for error in (exc.details or {}).get("writeErrors", [])
         ):
-            raise HTTPException(
-                409, "A course or lesson identifier is already in use. Refresh publication status."
-            ) from None
+            raise HTTPException(409, "A record already exists. Refresh before retrying.") from None
         raise HTTPException(
             503, "Could not confirm the lesson write. Refresh publication status before retrying."
         ) from None
-    except PyMongoError:
+    except PyMongoError as exc:
+        check_cache_limit(exc)
         # Retryable commits are handled by Motor. Do not assume an ambiguous
         # commit failed and do not retry outside the transaction.
         raise HTTPException(
@@ -511,7 +523,7 @@ async def publish(db, did, actor, req):
 
 async def verify_release(db, pub, session):
     """Compare the approved source, the recorded release and the actual live rows."""
-    d = await db.ai_course_drafts.find_one({"_id": pub["_id"]}, session=session)
+    d = await store.read(db, {"_id": pub["_id"]}, session=session)
     guard(d and d.get("publication") == marked(pub), CONFLICT)
     count = await db.ai_publication_events.count_documents(
         {

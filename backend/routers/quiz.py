@@ -8,6 +8,8 @@ from pydantic import BaseModel, Field, ValidationError
 from fastapi import APIRouter, Depends, HTTPException, status
 from auth import get_current_user, require_admin
 from database import db
+from services import studio_exams as studio
+from services.ai_catalogue import assert_manual
 from models.quiz import (
     Quiz,
     QuizCreate,
@@ -106,6 +108,7 @@ def quiz_public_response(quiz: Quiz, include_questions=True):
         "max_attempts": quiz.max_attempts,
         "is_published": quiz.is_published,
         "question_count": len(quiz.questions),
+        "studio_managed": quiz.studio_managed,
         "questions": [
             {
                 "id": question.id,
@@ -149,6 +152,10 @@ async def check_quiz_access(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="You are not enrolled in this course",
         )
+    if quiz.studio_managed:
+        bank=await db.quizzes.find_one({"_id":quiz.id})
+        await studio.check_bank(db,bank)
+        return await studio.grant(db,bank,user.id)
     # Payment/enrollment approval check
     payment_status = enrollment.get("payment_status")
     if payment_status and payment_status != "approved":
@@ -232,6 +239,7 @@ async def create_quiz(
             status_code=status.HTTP_404_NOT_FOUND,
             detail="Course not found",
         )
+    assert_manual(course)
     # Check lesson exists
     if payload.lesson_id:
         lesson = await db.lessons.find_one(
@@ -309,6 +317,9 @@ async def update_quiz(
             status_code=status.HTTP_404_NOT_FOUND,
             detail="Quiz not found",
         )
+    assert_manual(existing)
+    if payload.course_id:
+        assert_manual(await db.courses.find_one({"_id":payload.course_id}))
     update_data = payload.model_dump(
         exclude_unset=True
     )
@@ -361,6 +372,7 @@ async def delete_quiz(
     admin: User = Depends(require_admin),
 ):
     """Delete a quiz and its attempts."""
+    assert_manual(await db.quizzes.find_one({"_id":quiz_id}))
     result = await db.quizzes.delete_one(
         {"_id": quiz_id}
     )
@@ -544,6 +556,8 @@ def exam_count(quiz, settings):
 
 
 async def assigned_exam(quiz, user):
+    if quiz.studio_managed:
+        return await studio.start(db,quiz,user)
     attempts_used = await db.quiz_attempts.count_documents({"quiz_id": quiz.id, "user_id": user.id})
     if attempts_used >= quiz.max_attempts:
         raise HTTPException(403, "Maximum quiz attempts reached")
@@ -626,6 +640,7 @@ async def save_exam_settings(
     admin: User = Depends(require_admin),
 ):
     doc = await db.quizzes.find_one({"_id": quiz_id})
+    assert_manual(doc)
     if not doc:
         raise HTTPException(404, "Quiz not found")
     quiz = Quiz.from_mongo(doc)
@@ -706,12 +721,13 @@ async def get_course_quizzes(
         1,
     ).to_list(length=None)
 
-    return [
-        quiz_public_response(
-            Quiz.from_mongo(doc), include_questions=False
-        )
-        for doc in quiz_docs
-    ]
+    result=[]
+    for doc in quiz_docs:
+        item=quiz_public_response(Quiz.from_mongo(doc),include_questions=False)
+        if doc.get("studio_managed"):
+            item.update(await studio.student_view(db,doc,user,enrollment))
+        result.append(item)
+    return result
 
 
 # ============================================================
@@ -737,6 +753,7 @@ async def get_lesson_quiz(
     quiz_doc = await db.quizzes.find_one(
         {
             "lesson_id": lesson_id,
+            "studio_managed":{"$ne":True},
             "quiz_type": "lesson",
             "is_published": True,
         }
@@ -797,6 +814,9 @@ async def save_exam_answer(
     if not session or session["state"] != "active":
         raise HTTPException(409, "No active exam session")
     if now_utc() >= utc_date(session["deadline_at"]):
+        if quiz.studio_managed:
+            await studio.finish(db,quiz,user,payload.session_id,{})
+            raise HTTPException(410,"Time expired. Saved answers were submitted.")
         await finalize_session(quiz, user, session, timed_out=True)
         raise HTTPException(410, "Exam time expired; saved answers were graded")
     if payload.question_id not in session["question_ids"]:
@@ -830,6 +850,8 @@ async def submit_quiz(
         raise HTTPException(404, "Quiz not found")
     quiz = Quiz.from_mongo(quiz_doc)
     await check_quiz_access(quiz, user)
+    if quiz.studio_managed:
+        return await studio.finish(db,quiz,user,payload.session_id,payload.answers)
     attempts = await db.quiz_attempts.count_documents({"quiz_id": quiz.id, "user_id": user.id})
     sid = f"{quiz.id}:{user.id}:{attempts + 1}"
     session = await db.quiz_exam_sessions.find_one({"_id": sid})
@@ -876,6 +898,8 @@ async def get_my_attempts(
         "submitted_at",
         -1,
     ).to_list(length=None)
+    if quiz.get("studio_managed"):
+        return [studio.result(a) for a in attempts]
     return [
         {
             "id": attempt["_id"],
@@ -909,6 +933,7 @@ async def get_all_attempts(
         {
             "id": attempt["_id"],
             "user_id": attempt["user_id"],
+            "grading_status":attempt.get("grading_status","graded"),
             "quiz_id": attempt["quiz_id"],
             "course_id": attempt["course_id"],
             "lesson_id": attempt.get("lesson_id"),
@@ -929,6 +954,7 @@ async def tag_existing_data_analytics_200(
 ):
     """One-time category backfill for the previously provided DA001-DA200 bank."""
     doc = await db.quizzes.find_one({"_id": quiz_id})
+    assert_manual(doc)
     if not doc:
         raise HTTPException(404, "Quiz not found")
     if (await db.quiz_exam_sessions.count_documents({"quiz_id": quiz_id}, limit=1)
@@ -959,6 +985,7 @@ async def import_questions(
     quiz_id: str, questions: list[dict], admin: User = Depends(require_admin)
 ):
     existing = await db.quizzes.find_one({"_id": quiz_id})
+    assert_manual(existing)
     if not existing:
         raise HTTPException(404, "Quiz not found")
     if await db.quiz_exam_sessions.count_documents({"quiz_id": quiz_id}, limit=1):

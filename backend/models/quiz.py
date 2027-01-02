@@ -24,6 +24,8 @@ class QuizQuestion(BaseModel):
     # Empty for short-answer questions.
     options: List[str] = Field(default_factory=list)
     correct_answer: str
+    # Kept out of public session and grading projections.
+    explanation: Optional[str] = None
 
 
 class QuizQuestionPublic(BaseModel):

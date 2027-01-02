@@ -2,10 +2,12 @@
 from datetime import datetime, timezone, timedelta
 from uuid import uuid4
 import secrets
+import hashlib
+import json
 from pymongo import ReturnDocument
 from pymongo.errors import DuplicateKeyError
-from pydantic import BaseModel, Field, ValidationError
-from fastapi import APIRouter, Depends, HTTPException, status
+from pydantic import BaseModel, Field, ValidationError, StrictBool
+from fastapi import APIRouter, Depends, HTTPException, status, Response
 from auth import get_current_user, require_admin
 from database import db
 from services import studio_exams as studio
@@ -1040,3 +1042,153 @@ async def import_questions(
         )
     return {"message": "Questions imported successfully", "imported": len(questions),
             "total_questions": len(parsed), "quiz_id": quiz_id}
+
+
+# Optional release of worked explanations. This never changes the protected
+# quiz, assessment, course approval, or settings used to grade an attempt.
+class ExplanationAccess(BaseModel):
+    enabled: StrictBool
+    revision: int = Field(ge=0, strict=True)
+    preview: str = Field(pattern=r"^[0-9a-f]{64}$")
+
+
+def explanation_revision(bank):
+    # Bind the decision to the precise questions and course the administrator inspected.
+    source = [bank.get(k) for k in (
+        "_id", "course_id", "lesson_id", "quiz_type", "title",
+        "description", "questions", "max_attempts",
+    )]
+    body = json.dumps(source, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(body.encode("utf-8")).hexdigest()
+
+
+def explanation_text(question):
+    value = question.get("explanation")
+    return value if isinstance(value, str) and value.strip() else ""
+
+
+async def explanation_bank(quiz_id):
+    bank = await db.quizzes.find_one({"_id": quiz_id})
+    if not bank:
+        raise HTTPException(404, "Quiz not found.")
+    if bank.get("studio_managed"):
+        await studio.check_bank(db, bank)
+    return bank
+
+
+@router.get("/admin/{quiz_id}/worked-explanations")
+async def preview_worked_explanations(
+    quiz_id: str, response: Response, admin: User = Depends(require_admin)
+):
+    response.headers["Cache-Control"] = "private, no-store"
+    bank = await explanation_bank(quiz_id)
+    policy = await db.quiz_explanation_settings.find_one({"_id": quiz_id}) or {}
+    version = explanation_revision(bank)
+    return {
+        "title": bank["title"],
+        "revision": policy.get("revision", 0),
+        "preview": version,
+        "enabled": bool(policy.get("enabled") and policy.get("preview") == version),
+        "questions": [
+            {"question": q["question"], "options": q.get("options", []),
+             "explanation": explanation_text(q)}
+            for q in bank.get("questions", [])
+        ],
+    }
+
+
+@router.put("/admin/{quiz_id}/worked-explanations")
+async def set_worked_explanations(
+    quiz_id: str, payload: ExplanationAccess, admin: User = Depends(require_admin)
+):
+    bank = await explanation_bank(quiz_id)
+    version = explanation_revision(bank)
+    if payload.preview != version:
+        raise HTTPException(409, "Questions changed. Review the current explanations first.")
+    if payload.enabled:
+        questions = bank.get("questions", [])
+        if not any(explanation_text(q) for q in questions):
+            raise HTTPException(409, "This question bank contains no explanations.")
+        if len({q["id"] for q in questions}) != len(questions):
+            raise HTTPException(409, "Duplicate question identifiers prevent safe review.")
+    record = {
+        "enabled": payload.enabled,
+        "preview": version,
+        "updated_by": admin.id,
+        "updated_at": now_utc(),
+        "revision": payload.revision + 1,
+    }
+    # The unique _id prevents two first-time decisions from both succeeding.
+    try:
+        result = await db.quiz_explanation_settings.update_one(
+            {"_id": quiz_id, "revision": payload.revision},
+            {"$set": record},
+            upsert=payload.revision == 0,
+        )
+    except DuplicateKeyError:
+        raise HTTPException(409, "Sharing changed. Refresh before saving.") from None
+    if not result.matched_count and result.upserted_id is None:
+        raise HTTPException(409, "Sharing changed. Refresh before saving.")
+    return {"enabled": record["enabled"], "revision": record["revision"]}
+
+
+@router.get("/{quiz_id}/worked-explanations")
+async def read_worked_explanations(
+    quiz_id: str, response: Response, user: User = Depends(get_current_user)
+):
+    """Read only this student's assigned and fully graded questions, never the bank."""
+    response.headers["Cache-Control"] = "private, no-store"
+    empty = {"items": []}
+    if user.role != "student":
+        return empty
+    policy = await db.quiz_explanation_settings.find_one({"_id": quiz_id, "enabled": True})
+    if not policy:
+        return empty
+    bank = await db.quizzes.find_one({"_id": quiz_id, "is_published": True})
+    if not bank or policy.get("preview") != explanation_revision(bank):
+        return empty
+    quiz = Quiz.from_mongo(bank)
+    enrollment = await check_quiz_access(quiz, user)
+    if enrollment.get("access_granted") is not True or quiz.max_attempts < 1:
+        return empty
+    scope = {"quiz_id": quiz_id, "user_id": user.id}
+    if await db.quiz_exam_sessions.find_one(
+        {**scope, "state": {"$in": ["active", "submitting"]}}, {"_id": 1}
+    ):
+        return empty
+    attempts = await db.quiz_attempts.find(
+        scope, {"question_ids": 1, "course_id": 1, "score": 1,
+                "grading_status": 1, "session_id": 1, "submitted_at": 1}
+    ).sort("submitted_at", 1).to_list(length=None)
+    if len(attempts) < quiz.max_attempts or any(
+        a.get("course_id") != quiz.course_id
+        or a.get("grading_status", "graded") != "graded" or a.get("score") is None
+        for a in attempts
+    ):
+        return empty
+    sessions = {
+        s["_id"]: s["question_ids"] async for s in db.quiz_exam_sessions.find(
+            {**scope, "state": "submitted", "question_ids": {"$exists": True}},
+            {"question_ids": 1},
+        )
+    }
+    by_id = {q["id"]: q for q in bank["questions"]}
+    if len(by_id) != len(bank["questions"]):
+        return empty
+    items = []
+    for number, attempt in enumerate(attempts, 1):
+        assigned = attempt.get("question_ids")
+        if not assigned or sessions.get(attempt.get("session_id")) != assigned:
+            continue
+        questions = []
+        for position, qid in enumerate(assigned, 1):
+            q = by_id.get(qid)
+            if q and explanation_text(q):
+                questions.append({
+                    "position": position,
+                    "question": q["question"],
+                    "explanation": explanation_text(q),
+                })
+        if questions:
+            items.append({"number": number, "questions": questions})
+    return {"items": items}
